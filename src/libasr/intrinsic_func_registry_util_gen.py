@@ -308,7 +308,10 @@ intrinsic_funcs_args = {
     "SameTypeAs": [
         {
             "args": [("any", "any")],
-            "return": "logical"
+            "return": "logical",
+            # 1: the comparison of exact dynamic types the compiler makes
+            # itself (ASRUtils::SameTypeAs::exact_dynamic_type).
+            "extra_overload_ids": [1]
         }
     ],
     "ExtendsTypeOf": [
@@ -553,9 +556,10 @@ intrinsic_funcs_args = {
     ],
     "Ifix": [
         {
+            # Any real kind. The frontend requires the default real kind,
+            # which is not a fixed kind 4.
             "args": [("real",)],
             "return": "int32",
-            "kind_validation": [{"first":{0: 4}}]
         }
     ],
     "Idint": [
@@ -1052,7 +1056,10 @@ def add_verify_arg_type_src(func_name):
         no_of_args_msg += f"{no_of_args}"
         else_if = "else if" if i > 0 else "if"
         src += 2 * indent + f"{else_if} (x.n_args == {no_of_args}) " + " {\n"
-        src += 3 * indent + f'ASRUtils::require_impl(x.m_overload_id == {i}, "Overload Id for {func_name} expected to be {i}, found " + std::to_string(x.m_overload_id), x.base.base.loc, diagnostics);\n'
+        overload_ids = [i] + arg_info.get("extra_overload_ids", [])
+        overload_cond = " || ".join(f"x.m_overload_id == {j}" for j in overload_ids)
+        overload_msg = " or ".join(str(j) for j in overload_ids)
+        src += 3 * indent + f'ASRUtils::require_impl({overload_cond}, "Overload Id for {func_name} expected to be {overload_msg}, found " + std::to_string(x.m_overload_id), x.base.base.loc, diagnostics);\n'
         compute_arg_types(3 * indent, no_of_args, "x.m_args")
         allow_polymorphic_arg = arg_info.get("allow_polymorphic_arg", None)
         condition, cond_in_msg = compute_arg_condition(no_of_args, args_lists, allow_polymorphic_arg, "x.m_args")
@@ -1175,6 +1182,10 @@ def add_create_func_arg_type_src(func_name):
     src += 2 * indent + "}\n"
 
 
+# Functions whose folded value has the default integer kind, which is then
+# also the kind of the reference.
+result_type_of_value = {"Trailz", "Leadz"}
+
 def add_create_func_return_src(func_name):
     global src, indent
     arg_infos = intrinsic_funcs_args[func_name]
@@ -1193,7 +1204,7 @@ def add_create_func_return_src(func_name):
             src += indent * 3 + f"upper_kind = std::max(upper_kind,ASRUtils::extract_kind_from_ttype_t(expr_type(args[i])));\n"
             src += indent * 2 + f"}}\n"
             src += indent * 2 + f"ASR::ttype_t* type_ = expr_duplicator.duplicate_ttype(ASRUtils::extract_type(expr_type(args[0])));\n"
-            src += indent * 2 + f"set_kind_to_ttype_t(type_,upper_kind);\n"
+            src += indent * 2 + f"type_ = type_with_kind(al, type_, upper_kind);\n"
         else:
             src += indent * 2 + "ASR::ttype_t* type_ = nullptr;\n"
             src += indent * 2 + f"type_ = expr_duplicator.duplicate_ttype(ASRUtils::extract_type(expr_type(args[{ret_type_arg_idx}])));\n"
@@ -1205,7 +1216,7 @@ def add_create_func_return_src(func_name):
         # The result is a character of the same kind as the argument, not of
         # the default kind.
         src += indent * 2 + f"if (is_character(*ASRUtils::expr_type(args[{char_kind_from_arg}]))) {{\n"
-        src += indent * 3 +     "set_kind_to_ttype_t(ASRUtils::extract_type(return_type),\n"
+        src += indent * 3 +     "return_type = type_with_kind(al, return_type,\n"
         src += indent * 4 +         f"ASRUtils::extract_kind_from_ttype_t(ASRUtils::expr_type(args[{char_kind_from_arg}])));\n"
         src += indent * 2 + "}\n"
     if kind_arg:
@@ -1223,7 +1234,7 @@ def add_create_func_return_src(func_name):
             src += indent * 4 +         f'append_error(diag, "Unsupported {func_name} kind \'" + std::to_string(kind) + "\' in `{func_name.lower()}()`, must be one of: {kinds_str}", args[1]->base.loc);\n'
             src += indent * 4 +         "return nullptr;\n"
             src += indent * 3 +     "}\n"
-        src += indent * 3 +     "set_kind_to_ttype_t(return_type, kind);\n"
+        src += indent * 3 +     "return_type = type_with_kind(al, return_type, kind);\n"
         src += indent * 2 + "}\n"
     real_32_except_complex = arg_infos[0].get("real_32_except_complex", False)
     if real_32_except_complex:
@@ -1231,7 +1242,7 @@ def add_create_func_return_src(func_name):
         src += indent * 3 + "ASR::ttype_t* arg_type = ASRUtils::expr_type(args[0]);\n"
         src += indent * 3 + "if (is_complex(*arg_type)) { \n"
         src += indent * 4 + "int kind = ASRUtils::extract_kind_from_ttype_t(arg_type); \n"
-        src += indent * 4 + "set_kind_to_ttype_t(return_type, kind); \n"
+        src += indent * 4 + "return_type = type_with_kind(al, return_type, kind);\n"
         src += indent * 3 + "} \n"
         src += indent * 2 + "} \n"
     src += indent * 2 + "ASR::expr_t *m_value = nullptr;\n"
@@ -1277,6 +1288,10 @@ def add_create_func_return_src(func_name):
         src += indent * 3 +     "if (diag.has_error()) {\n"
         src += indent * 4 +         f"return nullptr;\n"
         src += indent * 3 +     "}\n"
+        if func_name in result_type_of_value:
+            src += indent * 3 + "if (m_value) {\n"
+            src += indent * 4 +     "return_type = ASRUtils::expr_type(m_value);\n"
+            src += indent * 3 + "}\n"
         src += indent * 2 + "}\n"
         if "null" in intrinsic_funcs_ret_type.get(func_name, []):
             src += indent * 2 + f"return ASR::make_Expr_t(al, loc, ASRUtils::EXPR(ASR::make_IntrinsicElementalFunction_t(al, loc, static_cast<int64_t>(IntrinsicElementalFunctions::{func_name}), m_args.p, m_args.n, 0, return_type, m_value)));\n"

@@ -488,6 +488,7 @@ std::string GpuOffloadVisitor::unhonoured_clause(
         case ASR::omp_clauseType::OMPIf: return "if";
         case ASR::omp_clauseType::OMPSchedule: return "schedule";
         case ASR::omp_clauseType::OMPNumThreads: return "num_threads";
+        case ASR::omp_clauseType::OMPProcBind: return "proc_bind";
         default: return "";
     }
 }
@@ -1133,8 +1134,9 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
             LCOMPILERS_ASSERT(k_sym);
             ASR::Variable_t *k_var =
                 ASR::down_cast<ASR::Variable_t>(k_sym);
+            // The bounds are set below.
             ASR::Array_t *k_arr = ASR::down_cast<ASR::Array_t>(
-                ASRUtils::type_get_past_allocatable(k_var->m_type));
+                ASRUtils::type_get_past_allocatable(ASRUtils::own_type(al, k_var)));
 
             ASR::expr_t *host_member_expr = di.host_arg;
 
@@ -1225,11 +1227,12 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
         ASR::symbol_t *k_sym = kernel_scope->get_symbol(sym_name);
         LCOMPILERS_ASSERT(k_sym);
         ASR::Variable_t *k_var = ASR::down_cast<ASR::Variable_t>(k_sym);
-        ASR::ttype_t *k_type = k_var->m_type;
         if (!ASR::is_a<ASR::Array_t>(
-                *ASRUtils::type_get_past_allocatable_pointer(k_type))) {
+                *ASRUtils::type_get_past_allocatable_pointer(k_var->m_type))) {
             continue;
         }
+        // The bounds are set below.
+        ASR::ttype_t *k_type = ASRUtils::own_type(al, k_var);
         ASR::Array_t *k_arr = ASR::down_cast<ASR::Array_t>(
             ASRUtils::type_get_past_allocatable_pointer(k_type));
 
@@ -1529,7 +1532,8 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
                     ASR::down_cast<ASR::FunctionType_t>(
                         resolved_func->m_function_signature);
                 if (resolved_ftype->m_deftype ==
-                        ASR::deftypeType::Interface) {
+                        ASR::deftypeType::Interface &&
+                        resolved_func->n_body == 0) {
                     // Submodule interface: find the Implementation
                     // in a submodule already in the TU, or load it
                     // from disk (needed for --separate-compilation).
@@ -1581,14 +1585,8 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
                             std::string smod_prefix =
                                 parent_mod + "@";
                             std::vector<std::filesystem::path>
-                                mod_dirs;
-                            mod_dirs.push_back(
-                                pass_options.runtime_library_dir);
-                            mod_dirs.push_back(
-                                pass_options.mod_files_dir);
-                            mod_dirs.insert(mod_dirs.end(),
-                                pass_options.include_dirs.begin(),
-                                pass_options.include_dirs.end());
+                                mod_dirs = ASRUtils::get_mod_files_dirs(
+                                    pass_options);
                             for (auto &dir : mod_dirs) {
                                 if (dir.empty())
                                     dir = ".";
@@ -1661,7 +1659,8 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
                         ASR::down_cast<ASR::FunctionType_t>(
                             rf->m_function_signature);
                     if (rft->m_deftype ==
-                            ASR::deftypeType::Interface) {
+                            ASR::deftypeType::Interface &&
+                            rf->n_body == 0) {
                         // Still an interface after searching TU and
                         // .smod files — the submodule body is
                         // unavailable (e.g., parallel build race).
@@ -1890,7 +1889,8 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
                             ASR::down_cast<ASR::FunctionType_t>(
                                 proc_func->m_function_signature);
                         if (ftype->m_deftype ==
-                                ASR::deftypeType::Interface) {
+                                ASR::deftypeType::Interface &&
+                                proc_func->n_body == 0) {
                             // Submodule interface: find the
                             // Implementation in a submodule
                             // already in the TU, or load it from
@@ -1946,17 +1946,9 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
                                         parent_mod + "@";
                                     std::vector<
                                         std::filesystem::path>
-                                            mod_dirs;
-                                    mod_dirs.push_back(
-                                        pass_options
-                                            .runtime_library_dir);
-                                    mod_dirs.push_back(
-                                        pass_options.mod_files_dir);
-                                    mod_dirs.insert(mod_dirs.end(),
-                                        pass_options.include_dirs
-                                            .begin(),
-                                        pass_options.include_dirs
-                                            .end());
+                                            mod_dirs = ASRUtils::
+                                                get_mod_files_dirs(
+                                                    pass_options);
                                     for (auto &dir : mod_dirs) {
                                         if (dir.empty())
                                             dir = ".";
@@ -2136,16 +2128,20 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
     collect_funcs(kernel_scope);
 
     // A procedure of a module read from its module file is an external
-    // declaration on the host (ExternalUndefined), which the passes need
-    // not prepare for code generation: they drop the values of its
-    // variables, the named constants included. Its copy in the kernel,
-    // and every procedure the copy contains, is the definition the
-    // device code is generated from.
+    // declaration on the host (ExternalUndefined, or Interface for BindC),
+    // which the passes need not prepare for code generation: they drop the
+    // values of its variables, the named constants included. Its copy in
+    // the kernel, and every procedure the copy contains, is the definition
+    // the device code is generated from.
     for (ASR::Function_t *f : kernel_funcs) {
         ASR::FunctionType_t *ftype = ASRUtils::get_FunctionType(f);
         if (ftype->m_abi == ASR::abiType::ExternalUndefined
                 && ftype->m_deftype == ASR::deftypeType::Implementation) {
             ftype->m_abi = ASR::abiType::Source;
+        } else if (ftype->m_abi == ASR::abiType::BindC
+                && ftype->m_deftype == ASR::deftypeType::Interface
+                && f->n_body > 0) {
+            ftype->m_deftype = ASR::deftypeType::Implementation;
         }
     }
 
@@ -3796,7 +3792,7 @@ void GpuOffloadVisitor::visit_OMPRegion(const ASR::OMPRegion_t &region) {
             if (warp_slots) {
                 kernel_body.push_back(al, ASRUtils::STMT(
                     ASR::make_Assignment_t(al, loc, acc, ASRUtils::EXPR(
-                        ASR::make_GpuLaneReduce_t(al, loc, acc, r.op,
+                        ASR::make_GpuLaneReduce_t(al, loc, acc, r.op, 0,
                             ASRUtils::duplicate_type(al, r.scalar_type),
                             nullptr)),
                         nullptr, false, false, false, false)));

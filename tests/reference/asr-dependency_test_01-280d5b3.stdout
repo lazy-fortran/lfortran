@@ -228,8 +228,8 @@
                                     )]
                                     ()
                                     Private
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             dependency_config_t:
@@ -251,7 +251,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -279,7 +279,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -319,6 +319,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             dependency_node_t:
                                 (Struct
@@ -343,7 +344,7 @@
                                                     (Logical 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -371,7 +372,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -399,7 +400,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -431,7 +432,7 @@
                                                     (Logical 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -475,6 +476,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             dependency_tree_t:
                                 (Struct
@@ -514,7 +516,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -560,7 +562,7 @@
                                                     )
                                                     2 dependency_node_t
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -588,7 +590,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -633,7 +635,7 @@
                                                     (Integer 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -659,7 +661,7 @@
                                                     (Integer 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -685,7 +687,7 @@
                                                     (Integer 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -753,6 +755,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             find_dependency:
                                 (Function
@@ -949,7 +952,7 @@
                                     []
                                     (Var 7 pos)
                                     Private
-                                    .true.
+                                    .false.
                                     .true.
                                     ()
                                 )

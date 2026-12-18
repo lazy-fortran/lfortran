@@ -1360,6 +1360,15 @@ struct FixedFormRecursiveDescent {
             return true;
         }
 
+        // `nullify(p)` and `nullify (p)` (prescanned to `nullify(p)`, any
+        // case). Assignments such as `nullify = 1` or `nullify(i) = 1`
+        // were already handled above.
+        if (next_is(cur, "nullify")) {
+            push_token_advance(cur, "nullify");
+            tokenize_line(cur);
+            return true;
+        }
+
         if (next_is(cur, "goto")) {
             push_token_advance(cur, "goto");
             tokenize_line(cur);
@@ -1434,7 +1443,7 @@ struct FixedFormRecursiveDescent {
             return true;
         }
 
-        if (next_is(cur, "include")) {
+        if (next_is(cur, "include'") || next_is(cur, "include\"")) {
             push_token_advance(cur, "include");
             tokenize_line(cur);
             return true;
@@ -2174,6 +2183,12 @@ struct FixedFormRecursiveDescent {
             push_token_no_advance(cur, "continue");
             push_token_no_advance(cur, "\n");
         }
+        if (next_is(cur, "contains")) {
+            push_token_advance(cur, "contains");
+            push_token_no_advance(cur, "\n");
+            next_line(cur);
+            while(lex_procedure(cur));
+        }
         if (next_is(cur, "endfunction")) {
             push_token_advance(cur, "endfunction");
             tokenize_line(cur);
@@ -2357,7 +2372,7 @@ struct FixedFormRecursiveDescent {
         // we can define a global assignment
         unsigned char *nline = cur; next_line(nline);
         // eat_label(cur);
-        if (next_is(cur, "include")) {
+        if (next_is(cur, "include'") || next_is(cur, "include\"")) {
             push_token_advance(cur, "include");
             tokenize_line(cur);
         }
@@ -2386,6 +2401,15 @@ struct FixedFormRecursiveDescent {
         auto next = cur;
         while (*cur != '\0') {
             // eat_label(cur);
+            if (next_is_eol(cur)) {
+                // An empty line holds no global scope entity, it is a
+                // separator as in free form. The source is just "\n" if it
+                // is empty after preprocessing and prescanning, e.g. it has
+                // only comment lines.
+                push_token_advance(cur, "\n");
+                next = cur;
+                continue;
+            }
             next_line(next);
             lex_global_scope_item(cur, continue_compilation, diagnostics);
             next = cur;

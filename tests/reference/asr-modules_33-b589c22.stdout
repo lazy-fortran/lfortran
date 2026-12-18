@@ -241,8 +241,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             add_project_dependencies:
@@ -468,8 +468,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             dependency_config_t:
@@ -559,6 +559,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             dependency_node_t:
                                 (Struct
@@ -715,6 +716,7 @@
                                     ()
                                     7 dependency_config_t
                                     []
+                                    ()
                                 ),
                             dependency_tree_t:
                                 (Struct
@@ -1006,6 +1008,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             error_t:
                                 (Struct
@@ -1062,6 +1065,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             package_config_t:
                                 (Struct
@@ -1118,6 +1122,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             update_dependency:
                                 (Function
@@ -1314,8 +1319,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 )
                         })
@@ -1688,6 +1693,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     fpm_model_modules_33
@@ -1724,8 +1730,8 @@
                                                     5
                                                     1_add
                                                     10 add
-                                                    1_dependency_tree_t
-                                                    []
+                                                    fpm_dependency_modules_33
+                                                    [dependency_tree_t]
                                                     add
                                                     Private
                                                 ),
@@ -2087,8 +2093,8 @@
                                     )]
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             error_t:

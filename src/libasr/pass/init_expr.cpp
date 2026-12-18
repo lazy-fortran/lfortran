@@ -222,9 +222,12 @@ class InitExprVisitor : public ASR::CallReplacerOnExpressionsVisitor<InitExprVis
             ASR::symbol_t* asr_owner = ASRUtils::get_asr_owner(&(x.base));
             // A variable of a module, or a global an interactive cell declares
             // directly in its translation unit, is initialized statically:
-            // there is no body to put assignments into.
+            // there is no body to put assignments into. So is a threadprivate
+            // variable, which the openmp pass makes a global: the initial
+            // value of every thread's copy is static data.
             bool is_static_global = (asr_owner && ASR::is_a<ASR::Module_t>(*asr_owner))
-                || ASRUtils::is_tu_scope(x.m_parent_symtab);
+                || ASRUtils::is_tu_scope(x.m_parent_symtab)
+                || x.m_storage == ASR::storage_typeType::Threadprivate;
             ASR::expr_t* symbolic_value = x.m_symbolic_value;
             if( symbolic_value && ASR::is_a<ASR::Cast_t>(*symbolic_value) ) {
                 symbolic_value = ASR::down_cast<ASR::Cast_t>(symbolic_value)->m_arg;
@@ -238,7 +241,14 @@ class InitExprVisitor : public ASR::CallReplacerOnExpressionsVisitor<InitExprVis
             bool can_lower_struct_array_broadcast = is_struct_array_broadcast &&
                 x.m_storage != ASR::storage_typeType::Parameter &&
                 x.m_storage != ASR::storage_typeType::Save &&
+                x.m_storage != ASR::storage_typeType::Threadprivate &&
                 !(asr_owner && ASR::is_a<ASR::Module_t>(*asr_owner));
+            bool can_lower_intrinsic_array_broadcast = symbolic_value &&
+                ASR::is_a<ASR::ArrayBroadcast_t>(*symbolic_value) &&
+                !is_struct_array_broadcast &&
+                x.m_storage != ASR::storage_typeType::Parameter &&
+                x.m_abi != ASR::abiType::BindC &&
+                !is_static_global;
             // The initial value of a variable in a common block is the
             // initial value of the block's static storage, not code.
             // A constant initializer, including a derived-type StructConstant
@@ -251,7 +261,8 @@ class InitExprVisitor : public ASR::CallReplacerOnExpressionsVisitor<InitExprVis
                    ASR::is_a<ASR::StructConstructor_t>(*symbolic_value) ||
                    (ASR::is_a<ASR::Cast_t>(*x.m_symbolic_value) && ASR::is_a<ASR::ArrayReshape_t>(*symbolic_value)) ||
                    ASR::is_a<ASR::ArrayConstructor_t>(*symbolic_value) ||
-                   can_lower_struct_array_broadcast)) ||
+                   can_lower_struct_array_broadcast ||
+                   can_lower_intrinsic_array_broadcast)) ||
                  (is_static_global &&
                   (ASR::is_a<ASR::ArrayConstant_t>(*symbolic_value) ||
                    ASR::is_a<ASR::ArrayConstructor_t>(*symbolic_value) ||
@@ -270,7 +281,7 @@ class InitExprVisitor : public ASR::CallReplacerOnExpressionsVisitor<InitExprVis
             SymbolTable* current_scope_copy = current_scope;
             current_scope = x.m_parent_symtab;
             if (x.m_symbolic_value && (x.m_storage != ASR::storage_typeType::Parameter ||
-                ASR::is_a<ASR::ArrayReshape_t>(*symbolic_value))) {
+                (x.m_value == nullptr && ASR::is_a<ASR::ArrayReshape_t>(*symbolic_value)))) {
                 ASR::expr_t** current_expr_copy = current_expr;
                 current_expr = const_cast<ASR::expr_t**>(&(x.m_symbolic_value));
                 call_replacer();

@@ -413,3 +413,192 @@ end program
     REQUIRE(second.ok);
     CHECK(second.result == first.result);
 }
+
+TEST_CASE("asr_to_fortran prints derived type extending imported parent") {
+    const std::string source = R"(
+module base_mod
+    implicit none
+    type :: parent_t
+        integer :: x = 1
+    end type parent_t
+end module base_mod
+
+module child_mod
+    use base_mod, only: parent_t
+    implicit none
+    type, extends(parent_t) :: child_t
+        integer :: y = 2
+    end type child_t
+end module child_mod
+
+module renamed_child_mod
+    use base_mod, only: base_parent => parent_t
+    implicit none
+    type, extends(base_parent) :: renamed_child_t
+        integer :: z = 3
+    end type renamed_child_t
+end module renamed_child_mod
+
+program test_ext_parent
+    use child_mod, only: child_t
+    use renamed_child_mod, only: renamed_child_t
+    implicit none
+    type(child_t) :: c
+    type(renamed_child_t) :: rc
+    print *, c%x, c%y, rc%x, rc%z
+end program test_ext_parent
+)";
+
+    LCompilers::CompilerOptions compiler_options;
+    FortranEvaluator evaluator(compiler_options);
+    LocationManager lm;
+    LocationManager::FileLocations file;
+    file.in_filename = "ext_parent_printer_test.f90";
+    lm.files.push_back(file);
+    lm.file_ends.push_back(LCompilers::LFortran::source_offset(source.size()));
+    Diagnostics diagnostics;
+
+    Result<LCompilers::ASR::TranslationUnit_t *> result =
+        evaluator.get_asr2(source, lm, diagnostics);
+    REQUIRE(result.ok);
+    REQUIRE(LCompilers::asr_verify(*result.result, true, diagnostics));
+
+    Result<std::string> printed = LCompilers::asr_to_fortran(*result.result,
+        diagnostics, false, 4);
+    REQUIRE(printed.ok);
+    CHECK(printed.result.find("type, extends(parent_t) :: child_t") != std::string::npos);
+    CHECK(printed.result.find("type, extends(base_parent) :: renamed_child_t") != std::string::npos);
+}
+
+TEST_CASE("AST->ASR computes deterministic and side_effect_free flags and verifies invariants") {
+    const std::string source = R"(
+module purity_test_mod
+    implicit none
+    integer, parameter :: k = 3
+    integer :: g = 0
+    integer, pointer :: gp => null()
+contains
+    integer function leaf_math(x, y) result(r)
+        integer, intent(in) :: x, y
+        r = k * x + y
+    end function leaf_math
+
+    integer function read_global(x) result(r)
+        integer, intent(in) :: x
+        r = x + g
+    end function read_global
+
+    subroutine write_global(x)
+        integer, intent(in) :: x
+        g = x
+    end subroutine write_global
+
+    subroutine do_print(x)
+        integer, intent(in) :: x
+        print *, x
+    end subroutine do_print
+
+    integer function with_save(x) result(r)
+        integer, intent(in) :: x
+        integer, save :: acc = 0
+        acc = acc + x
+        r = acc
+    end function with_save
+
+    integer function call_leaf(x) result(r)
+        integer, intent(in) :: x
+        r = leaf_math(x, 1)
+    end function call_leaf
+
+    integer function call_read_global(x) result(r)
+        integer, intent(in) :: x
+        r = read_global(x)
+    end function call_read_global
+
+    subroutine call_write_global(x)
+        integer, intent(in) :: x
+        call write_global(x)
+    end subroutine call_write_global
+
+    subroutine call_print(x)
+        integer, intent(in) :: x
+        call do_print(x)
+    end subroutine call_print
+
+    subroutine nullify_global()
+        nullify(gp)
+    end subroutine nullify_global
+end module purity_test_mod
+)";
+    namespace ASR = LCompilers::ASR;
+    LCompilers::CompilerOptions compiler_options;
+    FortranEvaluator evaluator(compiler_options);
+    LocationManager lm;
+    LocationManager::FileLocations file;
+    file.in_filename = "purity_test_mod.f90";
+    lm.files.push_back(file);
+    lm.file_ends.push_back(LCompilers::LFortran::source_offset(source.size()));
+    Diagnostics diagnostics;
+
+    Result<ASR::TranslationUnit_t *> result =
+        evaluator.get_asr2(source, lm, diagnostics);
+    INFO(diagnostics.render2());
+    REQUIRE(result.ok);
+    REQUIRE(LCompilers::asr_verify(*result.result, true, diagnostics));
+
+    auto *mod = ASR::down_cast<ASR::Module_t>(
+        result.result->m_symtab->get_symbol("purity_test_mod"));
+    REQUIRE(mod != nullptr);
+
+    auto get_fn = [&](const std::string &name) -> ASR::Function_t* {
+        ASR::symbol_t *s = mod->m_symtab->get_symbol(name);
+        REQUIRE(s != nullptr);
+        return ASR::down_cast<ASR::Function_t>(s);
+    };
+
+    auto *leaf_math = get_fn("leaf_math");
+    CHECK(leaf_math->m_deterministic == true);
+    CHECK(leaf_math->m_side_effect_free == true);
+
+    auto *read_global = get_fn("read_global");
+    CHECK(read_global->m_deterministic == false);
+    CHECK(read_global->m_side_effect_free == true);
+
+    auto *write_global = get_fn("write_global");
+    CHECK(write_global->m_deterministic == false);
+    CHECK(write_global->m_side_effect_free == false);
+
+    auto *do_print = get_fn("do_print");
+    CHECK(do_print->m_deterministic == false);
+    CHECK(do_print->m_side_effect_free == false);
+
+    auto *with_save = get_fn("with_save");
+    CHECK(with_save->m_deterministic == false);
+    CHECK(with_save->m_side_effect_free == false);
+
+    auto *call_leaf = get_fn("call_leaf");
+    CHECK(call_leaf->m_deterministic == true);
+    CHECK(call_leaf->m_side_effect_free == true);
+
+    auto *call_read_global = get_fn("call_read_global");
+    CHECK(call_read_global->m_deterministic == false);
+    CHECK(call_read_global->m_side_effect_free == true);
+
+    auto *call_write_global = get_fn("call_write_global");
+    CHECK(call_write_global->m_deterministic == false);
+    CHECK(call_write_global->m_side_effect_free == false);
+
+    auto *call_print = get_fn("call_print");
+    CHECK(call_print->m_deterministic == false);
+    CHECK(call_print->m_side_effect_free == false);
+
+    auto *nullify_global = get_fn("nullify_global");
+    CHECK(nullify_global->m_deterministic == false);
+    CHECK(nullify_global->m_side_effect_free == false);
+
+    // ASR verification must reject falsely marking read_global as deterministic.
+    read_global->m_deterministic = true;
+    Diagnostics verify_diag;
+    CHECK_FALSE(LCompilers::asr_verify(*result.result, false, verify_diag));
+    read_global->m_deterministic = false;
+}

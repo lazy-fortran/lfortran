@@ -305,6 +305,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             integer_kinds:
                                 (ExternalSymbol
@@ -615,6 +616,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             omap_insert_key_value:
                                 (Function
@@ -1122,6 +1124,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             output_unit:
                                 (ExternalSymbol
@@ -1312,8 +1315,8 @@
                                     14
                                     1_insert
                                     11 insert
-                                    integer32complex32orderedmap
-                                    []
+                                    gftl2_integer32complex32orderedmap
+                                    [integer32complex32orderedmap]
                                     insert
                                     Private
                                 ),

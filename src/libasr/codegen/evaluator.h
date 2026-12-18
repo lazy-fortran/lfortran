@@ -45,12 +45,17 @@ std::string apply_macos_deployment_target(const std::string &triple);
 // is not a macOS or Darwin triple.
 std::string macos_platform_version(const std::string &triple);
 
+// GCC/Clang's default `-mlarge-data-threshold` (64 KiB) for x86-64 ELF
+// medium/large code models.
+constexpr uint64_t x86_64_large_data_threshold = 65536;
+
 struct LLVMTargetConfig {
     std::string triple;
     std::string cpu = "generic";
     std::string tune_cpu;
     std::string features;
     std::string data_layout;
+    CodeModel code_model = CodeModel::Default;
     bool emit_cpu_attribute = false;
     bool host_target = false;
     bool fast = false;
@@ -58,6 +63,7 @@ struct LLVMTargetConfig {
     // an add into an FMA, like `-ffp-contract=fast` in clang and flang.
     bool fast_math = false;
 
+    bool uses_x86_64_elf_large_data() const;
     void apply_target_attributes(llvm::Module &module) const;
 };
 
@@ -160,6 +166,28 @@ public:
         T (*f)(Args...) = (T (*)(Args...))addr;
         return f(args...);
     }
+
+    // Cooperative interruption of one JIT call. run_interruptible() calls
+    // fn(context) on this thread. Code compiled with
+    // CompilerOptions::cell_interrupts polls a process-wide runtime flag at
+    // loop back edges, backward gotos and procedure entry, and longjmps back
+    // here when the flag is set (src/libasr/runtime/lfortran_interrupt.h).
+    // A runtime error longjmps back here too, instead of ending the process.
+    // It returns `interrupted` if an interrupt abandoned the call, or was
+    // requested before it began, and `failed` if a runtime error did. The
+    // abandoned frames are not unwound: what they allocated leaks, and what
+    // they had done stays done. `fn` itself must not own anything that needs
+    // a destructor while it calls JIT code. Supported on Linux and macOS,
+    // x86-64 and AArch64; elsewhere `fn` runs to its end, and a runtime
+    // error ends the process.
+    enum class CallStatus { completed, interrupted, failed };
+    static bool interrupt_supported();
+    static CallStatus run_interruptible(void (*fn)(void *context), void *context);
+    // Any thread. The running call notices it at its next poll. The request
+    // is process-wide: only one interruptible call may run at a time.
+    static void request_interrupt();
+    // Clears the request, so that later calls run.
+    static void clear_interrupt();
 };
 
 

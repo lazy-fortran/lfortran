@@ -73,7 +73,11 @@ public:
         }
         if( size == 0 ) {
             std::string element_type_str = CUtils::get_c_type_from_ttype_t(element_type);
-            dims = "(" + element_type_str + "*)" + " malloc(sizeof(" + element_type_str + ")" + array_size + ")";
+            if (ASRUtils::is_character(*element_type)) {
+                dims = "(" + element_type_str + "*)" + " calloc(1" + array_size + ", sizeof(" + element_type_str + "))";
+            } else {
+                dims = "(" + element_type_str + "*)" + " malloc(sizeof(" + element_type_str + ")" + array_size + ")";
+            }
             is_fixed_size = false;
             return dims;
         }
@@ -92,6 +96,7 @@ public:
                              bool is_pointer,
                              ASR::abiType m_abi,
                              bool is_simd_array,
+                             bool inline_pointer_member = false,
                              const std::string &data_init = "") {
         std::string indent(indentation_level*indentation_spaces, ' ');
         std::string type_name_copy = type_name;
@@ -103,9 +108,13 @@ public:
             sub = original_type_name + " " + v_m_name + " __attribute__ (( vector_size(sizeof(" + original_type_name + ") * " + std::to_string(size) + ") ))";
             return;
         }
-        if( declare_value ) {
+        if (inline_pointer_member) {
+            LCOMPILERS_ASSERT(!declare_value && !dummy);
+            // The component owns its descriptor inline, not the target data.
+            sub = type_name_without_ptr + " " + v_m_name;
+        } else if( declare_value ) {
             std::string variable_name = std::string(v_m_name) + "_value";
-            sub = format_type_c("", type_name_without_ptr, variable_name, use_ref, dummy) + ";\n";
+            sub = format_type_c("", type_name_without_ptr, variable_name, use_ref, dummy) + " = {0};\n";
             sub += indent + format_type_c("", type_name, v_m_name, use_ref, dummy);
             sub += " = &" + variable_name;
             if( !is_pointer ) {
@@ -170,6 +179,9 @@ public:
             } else if( ASRUtils::is_array(mem_type) ) {
                 ASR::dimension_t* m_dims = nullptr;
                 size_t n_dims = ASRUtils::extract_dimensions_from_ttype(mem_type, m_dims);
+                if (ASRUtils::is_pointer(mem_type)) {
+                    continue;
+                }
                 std::string mem_var_name = current_scope->get_unique_name(
                     member_name + std::to_string(counter));
                 counter += 1;
@@ -220,6 +232,8 @@ public:
                         v.m_value && ASR::is_a<ASR::ArrayConstant_t>(*v.m_value)) {
                     data_init = " = " + array_constant_initializer(
                         ASR::down_cast<ASR::ArrayConstant_t>(v.m_value));
+                } else if (ASRUtils::is_character(*v_m_type)) {
+                    data_init = " = {0}";
                 }
                 generate_array_decl(sub, force_declare_name, type_name, dims,
                                     encoded_type_name, m_dims, n_dims,
@@ -230,11 +244,14 @@ public:
                                     v.m_intent != ASRUtils::intent_unspecified &&
                                     !is_struct_type_member && !is_module_var) || force_declare,
                                     is_fixed_size, false, ASR::abiType::Source, is_simd_array,
-                                    data_init);
+                                    false, data_init);
             }
         } else {
             bool is_fixed_size = true;
             std::string v_m_name = v.m_name;
+            if (c_scalar_allocatable(v.m_type)) {
+                type_name += "*";
+            }
             if( declare_as_constant ) {
                 type_name = "const " + type_name;
                 v_m_name = const_name;
@@ -245,8 +262,8 @@ public:
     }
 
     // The C type of a Var of the variable that the frame member `member`
-    // refers to: the descriptor pointer of an array, the pointer to a derived
-    // type object, and otherwise the type of its value.
+    // refers to: the descriptor pointer of an array, the owner pointer of a
+    // scalar allocatable, the pointer to a derived type, or the value type.
     std::string designator_type(const ASR::Variable_t &member) {
         ASR::ttype_t* t = ASR::down_cast<ASR::Reference_t>(member.m_type)->m_type;
         ASR::ttype_t* elem = ASRUtils::type_get_past_array(
@@ -274,6 +291,9 @@ public:
                 array_types_decls);
         }
         if (ASR::is_a<ASR::StructType_t>(*elem)) {
+            return elem_type + "*";
+        }
+        if (c_scalar_allocatable(t)) {
             return elem_type + "*";
         }
         return elem_type;
@@ -322,9 +342,14 @@ public:
             do_not_initialize = false;
         }
         std::string sub;
-        bool use_ref = (v.m_intent == ASRUtils::intent_out ||
-                        v.m_intent == ASRUtils::intent_inout);
         bool is_array = ASRUtils::is_array(v.m_type);
+        // A pointer-array dummy borrows its actual's writable descriptor,
+        // whether that descriptor is local or stored inline in a component.
+        bool use_ref = (v.m_intent == ASRUtils::intent_out ||
+                        v.m_intent == ASRUtils::intent_inout ||
+                        (c_scalar_allocatable(v.m_type) &&
+                         v.m_intent == ASRUtils::intent_unspecified))
+                    && !(is_array && ASRUtils::is_pointer(v.m_type));
         bool dummy = ASRUtils::is_arg_dummy(v.m_intent);
         ASR::dimension_t* m_dims = nullptr;
         size_t n_dims = ASRUtils::extract_dimensions_from_ttype(v.m_type, m_dims);
@@ -362,6 +387,9 @@ public:
             return sub;
         }
         if (ASRUtils::is_pointer(v_m_type)) {
+            bool is_struct_member = ASR::is_a<ASR::Struct_t>(
+                *ASR::down_cast<ASR::symbol_t>(
+                    v.m_parent_symtab->asr_owner));
             ASR::ttype_t *t2 = ASR::down_cast<ASR::Pointer_t>(v_m_type)->m_type;
             t2 = ASRUtils::type_get_past_array(t2);
             if (ASRUtils::is_integer(*t2)) {
@@ -380,7 +408,9 @@ public:
                                         v.m_intent != ASRUtils::intent_in &&
                                         v.m_intent != ASRUtils::intent_inout &&
                                         v.m_intent != ASRUtils::intent_out &&
-                                        v.m_intent != ASRUtils::intent_unspecified, is_fixed_size, true, ASR::abiType::Source, false);
+                                        v.m_intent != ASRUtils::intent_unspecified &&
+                                        !is_struct_member, is_fixed_size, true,
+                                        ASR::abiType::Source, false, is_struct_member);
                 } else {
                     bool is_fixed_size = true;
                     std::string dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
@@ -402,8 +432,10 @@ public:
                                         v.m_intent != ASRUtils::intent_in &&
                                         v.m_intent != ASRUtils::intent_inout &&
                                         v.m_intent != ASRUtils::intent_out &&
-                                        v.m_intent != ASRUtils::intent_unspecified,
-                                        is_fixed_size, true, ASR::abiType::Source, false);
+                                        v.m_intent != ASRUtils::intent_unspecified &&
+                                        !is_struct_member,
+                                        is_fixed_size, true, ASR::abiType::Source, false,
+                                        is_struct_member);
                 } else {
                     bool is_fixed_size = true;
                     std::string dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
@@ -438,8 +470,10 @@ public:
                                         v.m_intent != ASRUtils::intent_in &&
                                         v.m_intent != ASRUtils::intent_inout &&
                                         v.m_intent != ASRUtils::intent_out &&
-                                        v.m_intent != ASRUtils::intent_unspecified,
-                                        is_fixed_size, true, ASR::abiType::Source, is_simd_array);
+                                        v.m_intent != ASRUtils::intent_unspecified &&
+                                        !is_struct_member,
+                                        is_fixed_size, true, ASR::abiType::Source, is_simd_array,
+                                        is_struct_member);
                 } else {
                     bool is_fixed_size = true;
                     std::string dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
@@ -459,8 +493,10 @@ public:
                                         v.m_intent != ASRUtils::intent_in &&
                                         v.m_intent != ASRUtils::intent_inout &&
                                         v.m_intent != ASRUtils::intent_out &&
-                                        v.m_intent != ASRUtils::intent_unspecified,
-                                        is_fixed_size, false, ASR::abiType::Source, false);
+                                        v.m_intent != ASRUtils::intent_unspecified &&
+                                        !is_struct_member,
+                                        is_fixed_size, false, ASR::abiType::Source, false,
+                                        is_struct_member);
                  } else {
                     std::string ptr_char = "*";
                     if( !use_ptr_for_derived_type ) {
@@ -530,16 +566,13 @@ public:
                         ") is not supported by the C backend, only kind 1 is",
                         v.base.base.loc);
                 }
-                bool is_fixed_size = true;
-                dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
-                sub = format_type_c(dims, "char *", v.m_name, use_ref, dummy);
-                if(v.m_intent == ASRUtils::intent_local &&
-                    !(ASR::is_a<ASR::symbol_t>(*v.m_parent_symtab->asr_owner) &&
-                      ASR::is_a<ASR::Struct_t>(
-                        *ASR::down_cast<ASR::symbol_t>(v.m_parent_symtab->asr_owner))) &&
-                    !(dims.size() == 0 && v.m_symbolic_value) && !do_not_initialize) {
-                    sub += " = NULL";
-                    return sub;
+                if (is_array) {
+                    convert_variable_decl_util(v, is_array, declare_as_constant, use_ref, dummy,
+                        force_declare, force_declare_name, n_dims, m_dims, v_m_type, dims, sub);
+                } else {
+                    bool is_fixed_size = true;
+                    dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
+                    sub = format_type_c(dims, "char *", v.m_name, use_ref, dummy);
                 }
             } else if (ASR::is_a<ASR::StructType_t>(*v_m_type)) {
                 std::string indent(indentation_level*indentation_spaces, ' ');
@@ -558,7 +591,9 @@ public:
                                         v.m_intent != ASRUtils::intent_out &&
                                         v.m_intent != ASRUtils::intent_unspecified,
                                         is_fixed_size, false, ASR::abiType::Source, false);
-                } else if( v.m_intent == ASRUtils::intent_local && pre_initialise_derived_type) {
+                } else if( v.m_intent == ASRUtils::intent_local &&
+                        pre_initialise_derived_type &&
+                        !ASRUtils::is_allocatable(v.m_type)) {
                     bool is_fixed_size = true;
                     dims = convert_dims_c(n_dims, m_dims, v_m_type, is_fixed_size);
                     std::string value_var_name = v.m_parent_symtab->get_unique_name(std::string(v.m_name) + "_value");
@@ -568,6 +603,8 @@ public:
                         this->visit_expr(*v.m_symbolic_value);
                         std::string init = src;
                         sub += "=" + init;
+                    } else {
+                        sub += " = {0}";
                     }
                     sub += ";\n";
                     std::string ptr_char = "*";
@@ -592,11 +629,13 @@ public:
                     if( v.m_intent == ASRUtils::intent_in ||
                         v.m_intent == ASRUtils::intent_inout ||
                         v.m_intent == ASRUtils::intent_out ) {
-                        use_ref = false;
+                        use_ref = c_scalar_allocatable(v.m_type) &&
+                            v.m_intent != ASRUtils::intent_in;
                         dims = "";
                     }
                     std::string ptr_char = "*";
-                    if( !use_ptr_for_derived_type ) {
+                    if( !use_ptr_for_derived_type &&
+                            !ASRUtils::is_allocatable(v.m_type)) {
                         ptr_char.clear();
                     }
                     sub = format_type_c(dims, "struct " + der_type_name + ptr_char,
@@ -691,14 +730,60 @@ public:
                     }
                 }
                 if( init_expr ) {
-                    if (is_c && ASR::is_a<ASR::StringChr_t>(*init_expr)) {
-                        // TODO: Not supported yet
-                    } else {
-                        this->visit_expr(*init_expr);
-                        std::string init = src;
-                        sub += " = " + init;
+                    bool emitted = false;
+                    if (!is_array && ASRUtils::is_character(*v_m_type)) {
+                        ASR::String_t* str_type = ASR::down_cast<ASR::String_t>(v_m_type);
+                        int64_t target_len = 0;
+                        if (str_type->m_len_kind == ASR::string_length_kindType::ExpressionLength &&
+                                str_type->m_len != nullptr &&
+                                ASRUtils::extract_value(ASRUtils::expr_value(str_type->m_len), target_len)) {
+                            ASR::expr_t* const_val = ASRUtils::expr_value(
+                                v.m_value ? v.m_value : init_expr);
+                            if (const_val && ASR::is_a<ASR::StringConstant_t>(*const_val)) {
+                                ASR::StringConstant_t* sc = ASR::down_cast<ASR::StringConstant_t>(const_val);
+                                ASR::String_t* sc_type = ASRUtils::get_string_type(sc->m_type);
+                                int64_t val_len = 0;
+                                std::string padded;
+                                if (sc_type && sc_type->m_len &&
+                                        ASRUtils::extract_value(ASRUtils::expr_value(sc_type->m_len), val_len) &&
+                                        val_len >= 0) {
+                                    padded.assign(sc->m_s, static_cast<size_t>(val_len));
+                                } else {
+                                    padded.assign(sc->m_s);
+                                }
+                                size_t desired_len = target_len > 0 ? static_cast<size_t>(target_len) : 0;
+                                if (padded.size() > desired_len) {
+                                    padded.resize(desired_len);
+                                } else if (padded.size() < desired_len) {
+                                    padded.append(desired_len - padded.size(), ' ');
+                                }
+                                sub += " = \"" + str_escape_c(padded) + "\"";
+                                emitted = true;
+                            }
+                        }
+                    }
+                    if (!emitted) {
+                        if (is_c && ASR::is_a<ASR::StringChr_t>(*init_expr)) {
+                            // TODO: Not supported yet
+                        } else {
+                            this->visit_expr(*init_expr);
+                            std::string init = src;
+                            sub += " = " + init;
+                        }
                     }
                 }
+            }
+            bool is_struct_member = ASR::is_a<ASR::symbol_t>(*v.m_parent_symtab->asr_owner) &&
+                ASR::is_a<ASR::Struct_t>(
+                    *ASR::down_cast<ASR::symbol_t>(
+                        v.m_parent_symtab->asr_owner));
+            if (dims.empty() && !is_array &&
+                    (ASRUtils::is_allocatable(v.m_type) ||
+                     ASRUtils::is_character(*v_m_type)) &&
+                    v.m_intent == ASRUtils::intent_local &&
+                    !v.m_symbolic_value && !do_not_initialize &&
+                    !is_struct_member) {
+                sub += " = NULL";
             }
         }
         return sub;
@@ -747,21 +832,33 @@ public:
             v.m_value : v.m_symbolic_value;
         if (initializer) {
             ASR::expr_t* value = ASRUtils::expr_value(initializer);
-            if (!value || !ASR::is_a<ASR::ArrayConstant_t>(*value)) {
+            if (value == nullptr && ASR::is_a<ASR::ArrayBroadcast_t>(*initializer)) {
+                ASR::ArrayBroadcast_t* b = ASR::down_cast<ASR::ArrayBroadcast_t>(initializer);
+                ASR::expr_t* elem = ASRUtils::expr_value(b->m_array);
+                if (elem == nullptr) elem = b->m_array;
+                if (ASRUtils::get_fixed_size_of_array(b->m_type) != count
+                        || !ASRUtils::is_value_constant(elem)) {
+                    throw CodeGenError("the module array '" + name +
+                        "' needs a constant initializer in the c backend",
+                        v.base.base.loc);
+                }
+                init = array_broadcast_initializer(b, count);
+            } else if (!value || !ASR::is_a<ASR::ArrayConstant_t>(*value)) {
                 throw CodeGenError("the module array '" + name +
                     "' needs a constant initializer in the c backend",
                     v.base.base.loc);
+            } else {
+                ASR::ArrayConstant_t* a = ASR::down_cast<ASR::ArrayConstant_t>(
+                    value);
+                if (ASRUtils::get_fixed_size_of_array(a->m_type) != count ||
+                        (rank > 1 &&
+                         a->m_storage_format != ASR::arraystorageType::ColMajor)) {
+                    throw CodeGenError("the module array '" + name +
+                        "' has an unsupported initializer layout in the c "
+                        "backend", v.base.base.loc);
+                }
+                init = array_constant_initializer(a, lengths);
             }
-            ASR::ArrayConstant_t* a = ASR::down_cast<ASR::ArrayConstant_t>(
-                value);
-            if (ASRUtils::get_fixed_size_of_array(a->m_type) != count ||
-                    (rank > 1 &&
-                     a->m_storage_format != ASR::arraystorageType::ColMajor)) {
-                throw CodeGenError("the module array '" + name +
-                    "' has an unsupported initializer layout in the c "
-                    "backend", v.base.base.loc);
-            }
-            init = array_constant_initializer(a, lengths);
         }
         std::string dims_init = "{";
         for (size_t i = 0; i < rank; i++) {
@@ -1048,9 +1145,34 @@ R"(
         }
     }
 
+    // Defines at file scope the structs, enums and unions that `scope`
+    // declares, except the frame types (see declare_frame_types).
+    void define_types_in_scope(SymbolTable* scope) {
+        std::map<std::string, std::vector<std::string>> struct_dep_graph;
+        for (auto &item : scope->get_scope()) {
+            if ((ASR::is_a<ASR::Struct_t>(*item.second) ||
+                    ASR::is_a<ASR::Enum_t>(*item.second) ||
+                    ASR::is_a<ASR::Union_t>(*item.second)) &&
+                    !ASRUtils::is_frame_type(item.second)) {
+                std::vector<std::string> struct_deps_vec;
+                std::pair<char**, size_t> struct_deps_ptr = ASRUtils::symbol_dependencies(item.second);
+                for( size_t i = 0; i < struct_deps_ptr.second; i++ ) {
+                    struct_deps_vec.push_back(std::string(struct_deps_ptr.first[i]));
+                }
+                struct_dep_graph[item.first] = struct_deps_vec;
+            }
+        }
+        std::vector<std::string> struct_deps = ASRUtils::order_deps(struct_dep_graph);
+        for (auto &item : struct_deps) {
+            ASR::symbol_t* struct_sym = scope->get_symbol(item);
+            visit_symbol(*struct_sym);
+        }
+    }
+
     void visit_Program(const ASR::Program_t &x) {
         SymbolTable* current_scope_copy = current_scope;
         current_scope = x.m_symtab;
+        define_types_in_scope(x.m_symtab);
         declare_frame_types(*x.m_symtab);
         // Topologically sort all program functions
         // and then define them in the right order
@@ -1419,165 +1541,59 @@ R"(    // Initialise Numpy
     }
 
     /*
-        The C backend emits every character value as a byte string, so a
-        character item of kind 4 would be described to the runtime as four
-        byte code units it does not have.
-    */
-    void check_character_item_kind(ASR::ttype_t* type, const Location &loc) {
-        int64_t char_kind = ASRUtils::extract_kind_from_ttype_t(type);
-        if (char_kind != 1) {
-            throw CodeGenError("character(kind=" + std::to_string(char_kind) +
-                ") is not supported by the C backend, only kind 1 is", loc);
-        }
-    }
-
-    /*
-        Emits declarations, into the enclosing block, that format `x` with the
-        runtime's `_lcompilers_string_format_fortran`. The formatted text is
-        stored in `result_data` (char *) and its length in `result_len`.
-
-        The runtime takes each item by address and describes it by its type
-        code (`ASRUtils::get_format_type_code`, shared with the LLVM backend),
-        so every item is first stored in a local. A character item is passed
-        as a string descriptor holding its data and length.
-    */
-    std::string emit_string_format(const ASR::StringFormat_t &x,
-            const std::string &indent, const std::string &result_data,
-            const std::string &result_len, const std::string &decimal_mode,
-            const std::string &sign_mode, const std::string &round_mode) {
-        if (x.m_kind != ASR::string_format_kindType::FormatFortran
-                && x.m_kind != ASR::string_format_kindType::FormatFortranLeadingBlank) {
-            throw CodeGenError("only Fortran formatting is supported by the C backend",
-                x.base.base.loc);
-        }
-        if (x.n_dtio_bindings > 0) {
-            throw CodeGenError("user-defined derived-type output is not supported "
-                "by the C backend yet", x.base.base.loc);
-        }
-        std::string leading_blank =
-            x.m_kind == ASR::string_format_kindType::FormatFortranLeadingBlank ? "1" : "0";
-        std::string out;
-        std::string fmt_data = "NULL", fmt_len = "0";
-        if (x.m_fmt) {
-            if (ASRUtils::is_array(ASRUtils::expr_type(x.m_fmt))) {
-                throw CodeGenError("a character array format in write is not "
-                    "supported by the C backend yet", x.m_fmt->base.loc);
-            }
-            visit_expr(*x.m_fmt);
-            out += indent + "const char *" + result_data + "_fmt = " + src + ";\n";
-            fmt_data = result_data + "_fmt";
-            fmt_len = "strlen(" + fmt_data + ")";
-        }
-        std::string serialization, item_ptrs;
-        for (size_t i = 0; i < x.n_args; i++) {
-            ASR::expr_t* item = x.m_args[i];
-            ASR::ttype_t* type = ASRUtils::type_get_past_allocatable_pointer(
-                ASRUtils::expr_type(item));
-            if (ASRUtils::is_array(type)) {
-                throw CodeGenError("array items in write are not supported by "
-                    "the C backend yet", item->base.loc);
-            }
-            std::string code = ASRUtils::get_format_type_code(type);
-            bool is_string = ASR::is_a<ASR::String_t>(*type);
-            if (is_string) {
-                check_character_item_kind(type, item->base.loc);
-            }
-            if (code.empty() || ASR::is_a<ASR::CPtr_t>(*type) || (is_string &&
-                    ASR::down_cast<ASR::String_t>(type)->m_physical_type
-                        != ASR::DescriptorString)) {
-                throw CodeGenError("items of type " +
-                    ASRUtils::type_to_str_fortran_expr(type, item) +
-                    " in write are not supported by the C backend yet",
-                    item->base.loc);
-            }
-            if (i > 0) {
-                serialization += ",";
-            }
-            serialization += code;
-            std::string item_name = result_data + "_item" + std::to_string(i);
-            visit_expr(*item);
-            if (is_string) {
-                out += indent + "const char *" + item_name + "_data = " + src + ";\n";
-                out += indent + "struct { const char *data; int64_t len; } " + item_name
-                    + " = { " + item_name + "_data, (int64_t) strlen(" + item_name
-                    + "_data) };\n";
-            } else {
-                std::string item_type;
-                if (ASR::is_a<ASR::Logical_t>(*type)) {
-                    // The runtime reads a logical as an integer of the
-                    // serialized width, while C stores it as `bool`.
-                    item_type = "int" + std::to_string(
-                        ASRUtils::extract_kind_from_ttype_t(type) * 8) + "_t";
-                } else {
-                    item_type = CUtils::get_c_type_from_ttype_t(type);
-                }
-                out += indent + item_type + " " + item_name + " = " + src + ";\n";
-            }
-            item_ptrs += ", (void *) &" + item_name;
-        }
-        if (x.n_args == 0) {
-            item_ptrs = ", (void *) NULL";
-        }
-        out += indent + "int64_t " + result_len + ";\n";
-        out += indent + "char *" + result_data + " = _lcompilers_string_format_fortran("
-            "_lfortran_get_default_allocator(), " + fmt_data + ", " + fmt_len + ", \""
-            + serialization + "\", &" + result_len + ", 0, 0, " + decimal_mode + ", "
-            + sign_mode + ", " + round_mode + ", " + leading_blank + ", 0, 0, NULL"
-            + item_ptrs + ");\n";
-        return out;
-    }
-
-    /*
-        Checks that `unit`, the internal file of a write, is a character
-        variable whose storage this backend owns, and returns its type.
+        Checks that `target`, the internal file of a write or a character
+        specifier of inquire (named by `subject` in the messages), is a
+        character variable whose storage this backend owns, and returns its
+        type. The shared visitor of INQUIRE calls it through `self()`.
 
         The C backend keeps a fixed-length character variable as a `char *`
-        that starts out NULL and carries no length, so the write takes the
-        length from the declaration and writes into the variable's own buffer,
-        allocating a NUL-terminated buffer of that length the first time (so
-        once per variable, not once per write). That is only valid for a
-        variable nothing else gives storage to:
+        that starts out NULL and carries no length, so the statement takes
+        the length from the declaration and writes into the variable's own
+        buffer, allocating a NUL-terminated buffer of that length the first
+        time (so once per variable, not once per statement). That is only
+        valid for a variable nothing else gives storage to:
         a dummy argument may be bound to any of the caller's buffers, of a
         length the callee does not know, a variable with an initial value
         starts out pointing at a read-only string literal, and a `save`
         variable of a procedure is declared without `static`, so its buffer
         does not outlive the call.
     */
-    ASR::String_t* check_internal_file(ASR::expr_t* unit) {
-        const Location &loc = unit->base.loc;
-        if (ASRUtils::is_array(ASRUtils::expr_type(unit))) {
-            throw CodeGenError("a character array internal file in write is "
-                "not supported by the C backend yet", loc);
+    ASR::String_t* check_character_target(ASR::expr_t* target,
+            const std::string &subject) {
+        const Location &loc = target->base.loc;
+        if (ASRUtils::is_array(ASRUtils::expr_type(target))) {
+            throw CodeGenError("a character array as " + subject + " is not "
+                "supported by the C backend yet", loc);
         }
         ASR::Variable_t* var = nullptr;
-        if (ASR::is_a<ASR::Var_t>(*unit)) {
+        if (ASR::is_a<ASR::Var_t>(*target)) {
             ASR::symbol_t* sym = ASRUtils::symbol_get_past_external(
-                ASR::down_cast<ASR::Var_t>(unit)->m_v);
+                ASR::down_cast<ASR::Var_t>(target)->m_v);
             if (ASR::is_a<ASR::Variable_t>(*sym)) {
                 var = ASR::down_cast<ASR::Variable_t>(sym);
             }
         }
         if (var == nullptr) {
-            throw CodeGenError("only a character variable is supported as an "
-                "internal file in write by the C backend yet", loc);
+            throw CodeGenError("only a character variable is supported as "
+                + subject + " by the C backend yet", loc);
         }
-        ASR::String_t* str_type = ASRUtils::get_string_type(unit);
+        ASR::String_t* str_type = ASRUtils::get_string_type(target);
         if (str_type->m_len_kind != ASR::string_length_kindType::ExpressionLength
                 || str_type->m_len == nullptr) {
-            throw CodeGenError("an internal file of assumed or deferred length "
+            throw CodeGenError(subject + " of assumed or deferred length "
                 "is not supported by the C backend yet", loc);
         }
         if (ASRUtils::is_arg_dummy(var->m_intent)) {
-            throw CodeGenError("an internal file that is a dummy argument is not "
+            throw CodeGenError(subject + " that is a dummy argument is not "
                 "supported by the C backend yet", loc);
         }
         if (var->m_symbolic_value != nullptr) {
-            throw CodeGenError("an internal file with an initial value is not "
+            throw CodeGenError(subject + " with an initial value is not "
                 "supported by the C backend yet", loc);
         }
         if (var->m_intent != ASRUtils::intent_local ||
                 ASRUtils::is_allocatable_or_pointer(var->m_type)) {
-            throw CodeGenError("an internal file that is allocatable, a pointer "
+            throw CodeGenError(subject + " that is allocatable, a pointer "
                 "or a function result is not supported by the C backend yet", loc);
         }
         // A character variable is declared without `static`, so a `save`
@@ -1588,7 +1604,7 @@ R"(    // Initialise Numpy
                 !(ASR::is_a<ASR::symbol_t>(*owner) &&
                   (ASR::is_a<ASR::Program_t>(*ASR::down_cast<ASR::symbol_t>(owner)) ||
                    ASR::is_a<ASR::Module_t>(*ASR::down_cast<ASR::symbol_t>(owner))))) {
-            throw CodeGenError("an internal file with the save attribute in a "
+            throw CodeGenError(subject + " with the save attribute in a "
                 "procedure or a block is not supported by the C backend yet", loc);
         }
         return str_type;
@@ -1618,7 +1634,8 @@ R"(    // Initialise Numpy
         std::string inner_indent = indent + std::string(indentation_spaces, ' ');
         bool is_internal = x.m_unit &&
             ASRUtils::is_character(*ASRUtils::expr_type(x.m_unit));
-        ASR::String_t* internal_type = is_internal ? check_internal_file(x.m_unit) : nullptr;
+        ASR::String_t* internal_type = is_internal
+            ? check_character_target(x.m_unit, "an internal file") : nullptr;
         std::string out = indent + "{\n";
         std::string unit = "__lfortran_unit";
         std::string decimal_mode = "0", sign_mode = "0", round_mode = "0";
@@ -1725,6 +1742,14 @@ R"(    // Initialise Numpy
 
     void visit_Print(const ASR::Print_t &x) {
         std::string indent(indentation_level*indentation_spaces, ' ');
+        if (ASR::is_a<ASR::StringFormat_t>(*x.m_text)) {
+            ASR::StringFormat_t* str_fmt = ASR::down_cast<ASR::StringFormat_t>(x.m_text);
+            if (str_fmt->m_fmt != nullptr) {
+                std::string out = emit_formatted_print(*str_fmt, indent);
+                src = this->check_tmp_buffer() + out;
+                return;
+            }
+        }
         std::string tmp_gen = indent + "printf(\"", out = "";
         bracket_open++;
         std::vector<std::string> v;
@@ -1741,9 +1766,11 @@ R"(    // Initialise Numpy
                     && n_values > 0) {
                 tmp_gen += " ";
             }
-        } else if (ASR::is_a<ASR::String_t>(*ASRUtils::expr_type(x.m_text))) {
+        } else if (ASR::is_a<ASR::String_t>(
+                *ASRUtils::type_get_past_allocatable_pointer(ASRUtils::expr_type(x.m_text)))) {
             this->visit_expr(*x.m_text);
-            src = indent + "printf(\"%s\\n\"," + src + ");\n";
+            bracket_open--;
+            src = this->check_tmp_buffer() + indent + "printf(\"%s\\n\"," + src + ");\n";
             return;
         } else {
             throw CodeGenError("print statment supported for stringformat and single character argument",
@@ -1753,6 +1780,7 @@ R"(    // Initialise Numpy
         for (size_t i=0; i<n_values; i++) {
             this->visit_expr(*(str_fmt->m_args[i]));
             ASR::ttype_t* value_type = ASRUtils::expr_type(str_fmt->m_args[i]);
+            ASR::ttype_t* unwrapped_type = ASRUtils::type_get_past_allocatable(value_type);
             if( ASRUtils::is_array(value_type) ) {
                 src += "->data";
             }
@@ -1772,9 +1800,15 @@ R"(    // Initialise Numpy
                 out += indent + p_func + "(" + src + ");\n";
                 continue;
             }
-            tmp_gen +=c_ds_api->get_print_type(value_type, ASR::is_a<ASR::ArrayItem_t>(*(str_fmt->m_args[i])));
-            v.push_back(src);
-            if (ASR::is_a<ASR::Complex_t>(*value_type)) {
+            if (ASR::is_a<ASR::Logical_t>(*unwrapped_type) && !ASRUtils::is_array(value_type)) {
+                // Fortran list-directed output prints a logical as T or F
+                tmp_gen += "%s";
+                v.push_back("(" + src + ") ? \"T\" : \"F\"");
+            } else {
+                tmp_gen +=c_ds_api->get_print_type(value_type, ASR::is_a<ASR::ArrayItem_t>(*(str_fmt->m_args[i])));
+                v.push_back(src);
+            }
+            if (ASR::is_a<ASR::Complex_t>(*unwrapped_type)) {
                 v.pop_back();
                 v.push_back("creal(" + src + ")");
                 v.push_back("cimag(" + src + ")");
@@ -2030,7 +2064,8 @@ R"(    // Initialise Numpy
         std::string idx = std::move(src);
         this->visit_expr(*x.m_arg);
         std::string str = std::move(src);
-        src = "_lfortran_str_item_alloc(_lfortran_get_default_allocator(), " + str + ", " + idx + ")";
+        src = "_lfortran_str_item_c_alloc(_lfortran_get_default_allocator(), "
+            + str + ", " + idx + ")";
     }
 
     std::string generate_map_clauses(ASR::OMPMap_t* m) {
@@ -2161,9 +2196,68 @@ R"(    // Initialise Numpy
         return mapping;
     }
     void visit_StringLen(const ASR::StringLen_t &x) {
-        CHECK_FAST_C(compiler_options, x)
+        headers.insert("inttypes.h");
+        std::string ret_type = CUtils::get_c_type_from_ttype_t(x.m_type);
+        if (x.m_value != nullptr) {
+            this->visit_expr(*x.m_value);
+            src = "((" + ret_type + ")(" + src + "))";
+            last_expr_precedence = 2;
+            return;
+        }
+        if (ASR::is_a<ASR::StringSection_t>(*x.m_arg)) {
+            ASR::StringSection_t *sec = ASR::down_cast<ASR::StringSection_t>(x.m_arg);
+            bool is_step_one = !sec->m_step ||
+                (ASR::is_a<ASR::IntegerConstant_t>(*sec->m_step) &&
+                 ASR::down_cast<ASR::IntegerConstant_t>(sec->m_step)->m_n == 1);
+            if (sec->m_start != nullptr && sec->m_end != nullptr && is_step_one) {
+                this->visit_expr(*sec->m_start);
+                std::string left = std::move(src);
+                this->visit_expr(*sec->m_end);
+                std::string right = std::move(src);
+                src = "((" + ret_type + ")_lfortran_str_len_clamp((int64_t)("
+                    + right + ") - (int64_t)(" + left + ") + 1))";
+                last_expr_precedence = 2;
+                return;
+            }
+        }
+        ASR::ttype_t *arg_type = ASRUtils::extract_type(
+            ASRUtils::expr_type(x.m_arg));
+        if (ASR::is_a<ASR::String_t>(*arg_type)) {
+            ASR::String_t *str_type = ASR::down_cast<ASR::String_t>(arg_type);
+            if (str_type->m_len_kind == ASR::string_length_kindType::ExpressionLength
+                    && str_type->m_len != nullptr) {
+                int64_t const_len = 0;
+                if (ASRUtils::extract_value(str_type->m_len, const_len)) {
+                    int64_t clamped = const_len > 0 ? const_len : 0;
+                    src = "((" + ret_type + ")" + std::to_string(clamped) + ")";
+                    last_expr_precedence = 2;
+                    return;
+                }
+                this->visit_expr(*str_type->m_len);
+                std::string len_expr = std::move(src);
+                src = "((" + ret_type + ")_lfortran_str_len_clamp((int64_t)("
+                    + len_expr + ")))";
+                last_expr_precedence = 2;
+                return;
+            }
+        }
         this->visit_expr(*x.m_arg);
-        src = "strlen(" + src + ")";
+        std::string arg = std::move(src);
+        src = "((" + ret_type + ")strlen(" + arg + "))";
+        last_expr_precedence = 2;
+    }
+
+    void visit_Ichar(const ASR::Ichar_t &x) {
+        if (x.m_value != nullptr) {
+            this->visit_expr(*x.m_value);
+            return;
+        }
+        this->visit_expr(*x.m_arg);
+        std::string arg = std::move(src);
+        headers.insert("inttypes.h");
+        std::string ret_type = CUtils::get_c_type_from_ttype_t(x.m_type);
+        src = "((" + ret_type + ")(unsigned char)((" + arg + ")[0]))";
+        last_expr_precedence = 2;
     }
 
     void visit_OMPRegion(const ASR::OMPRegion_t &x) {
@@ -2193,6 +2287,8 @@ R"(    // Initialise Numpy
             opening_pragma = "#pragma omp task ";
         } else if (x.m_region == ASR::omp_region_typeType::Taskwait) {
             opening_pragma = "#pragma omp taskwait ";
+        } else if (x.m_region == ASR::omp_region_typeType::OMPFlush) {
+            opening_pragma = "#pragma omp flush ";
         } else if (x.m_region == ASR::omp_region_typeType::Master) {
             opening_pragma = "#pragma omp master ";
         } else if (x.m_region == ASR::omp_region_typeType::ParallelDo) {
@@ -2245,6 +2341,20 @@ R"(    // Initialise Numpy
                 clauses += " num_teams(";
                 visit_expr(*c->m_num_teams);
                 clauses += src + ")";
+            } else if (ASR::is_a<ASR::OMPNumThreads_t>(*clause)) {
+                ASR::OMPNumThreads_t* c = ASR::down_cast<ASR::OMPNumThreads_t>(clause);
+                clauses += " num_threads(";
+                visit_expr(*c->m_num_threads);
+                clauses += src + ")";
+            } else if (ASR::is_a<ASR::OMPProcBind_t>(*clause)) {
+                ASR::OMPProcBind_t* c = ASR::down_cast<ASR::OMPProcBind_t>(clause);
+                if (c->m_kind == ASR::proc_bind_kindType::ProcBindPrimary) {
+                    clauses += " proc_bind(master)";
+                } else if (c->m_kind == ASR::proc_bind_kindType::ProcBindClose) {
+                    clauses += " proc_bind(close)";
+                } else {
+                    clauses += " proc_bind(spread)";
+                }
             } else if (ASR::is_a<ASR::OMPThreadLimit_t>(*clause)) {
                 ASR::OMPThreadLimit_t* c = ASR::down_cast<ASR::OMPThreadLimit_t>(clause);
                 clauses += " thread_limit(";
@@ -2284,6 +2394,10 @@ R"(    // Initialise Numpy
                     op += "max";
                 } else if(c->m_operator == ASR::reduction_opType::ReduceMIN) {
                     op += "min";
+                } else if(c->m_operator == ASR::reduction_opType::ReduceAND) {
+                    op += "&&";
+                } else if(c->m_operator == ASR::reduction_opType::ReduceOR) {
+                    op += "||";
                 } else {
                     throw CodeGenError("Unsupported OpenMP reduction operator: " +
                         std::to_string((int)c->m_operator));
@@ -2307,13 +2421,16 @@ R"(    // Initialise Numpy
                 ASR::OMPMap_t* m = ASR::down_cast<ASR::OMPMap_t>(clause);
                 std::string map_clauses = generate_map_clauses(m);
                 clauses += map_clauses;
+            } else if (ASR::is_a<ASR::OMPNowait_t>(*clause)) {
+                clauses += " nowait";
             }
         }
         
         opening_pragma += clauses;
         
         if (x.m_region == ASR::omp_region_typeType::Barrier || 
-            x.m_region == ASR::omp_region_typeType::Taskwait) {
+            x.m_region == ASR::omp_region_typeType::Taskwait ||
+            x.m_region == ASR::omp_region_typeType::OMPFlush) {
             // These are standalone directives
             src = opening_pragma + "\n";
             return;

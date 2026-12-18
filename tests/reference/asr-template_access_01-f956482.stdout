@@ -379,7 +379,7 @@
                                                     (Real 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -413,6 +413,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             rmk:
                                 (Function
@@ -708,7 +709,7 @@
                                                                     )
                                                                     ()
                                                                     Source
-                                                                    Private
+                                                                    Public
                                                                     Required
                                                                     .false.
                                                                     .false.
@@ -746,6 +747,7 @@
                                                     ()
                                                     ()
                                                     []
+                                                    ()
                                                 ),
                                             f:
                                                 (Function

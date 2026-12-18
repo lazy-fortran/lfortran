@@ -72,6 +72,7 @@ static inline void set_stmt_name(decl_stmt_t &stmt, char *name) {
     switch (stmt.type) {
         case decl_stmtType::If:                ((If_t&)stmt).m_stmt_name = name; break;
         case decl_stmtType::DoLoop:            ((DoLoop_t&)stmt).m_stmt_name = name; break;
+        case decl_stmtType::InferDoLoop:       ((InferDoLoop_t&)stmt).m_stmt_name = name; break;
         case decl_stmtType::Block:             ((Block_t&)stmt).m_stmt_name = name; break;
         case decl_stmtType::AssociateBlock:    ((AssociateBlock_t&)stmt).m_stmt_name = name; break;
         case decl_stmtType::Critical:          ((Critical_t&)stmt).m_stmt_name = name; break;
@@ -330,6 +331,50 @@ static inline Vec<kind_item_t> a2kind_list(Allocator &al,
 #define KIND_ARG2C(id, l) make_kind_item_t(p.m_a, l, name2char(id), nullptr, \
         kind_item_typeType::Colon)
 
+// The value of a type parameter in a type parameter list whose values were
+// parsed as the arguments of a function reference: `4`, `n=4` or `:`.
+static inline kind_item_t fnarg_to_kind_item(const FnArg &a,
+        LCompilers::diag::Diagnostics &diag) {
+    kind_item_t r;
+    r.m_id = nullptr;
+    r.m_value = nullptr;
+    r.m_type = kind_item_typeType::Value;
+    if (a.keyword) {
+        r.loc = a.kw.loc;
+        r.m_id = a.kw.m_arg;
+        r.m_value = a.kw.m_value;
+        return r;
+    }
+    const fnarg_t &x = a.arg;
+    r.loc = x.loc;
+    if (!x.m_start && x.m_end && !x.m_step && x.m_label == 0) {
+        r.m_value = x.m_end;
+        return r;
+    }
+    r.m_type = kind_item_typeType::Colon;
+    // `:` is parsed with a step of 1 located at the `:` itself, which tells
+    // it apart from `::1`.
+    if (!(!x.m_start && !x.m_end && x.m_step && x.m_label == 0
+            && x.m_step->base.loc.first == x.loc.first
+            && x.m_step->base.loc.last == x.loc.last)) {
+        diag.add(LCompilers::diag::Diagnostic(
+            "a type parameter value must be an expression, `*` or `:`",
+            LCompilers::diag::Level::Error, LCompilers::diag::Stage::Parser,
+            {LCompilers::diag::Label("", {x.loc})}));
+    }
+    return r;
+}
+
+static inline Vec<kind_item_t> fnargs_to_kind_items(Allocator &al,
+        const Vec<FnArg> &args, LCompilers::diag::Diagnostics &diag) {
+    Vec<kind_item_t> v;
+    v.reserve(al, args.size());
+    for (auto &a : args) {
+        v.push_back(al, fnarg_to_kind_item(a, diag));
+    }
+    return v;
+}
+
 #define SIMPLE_ATTR(x, l) make_SimpleAttribute_t( \
             p.m_a, l, simple_attributeType::Attr##x)
 #define SIMPLE_ATTR_INVALID(l) make_SimpleAttribute_t( \
@@ -548,6 +593,33 @@ ast_t* fn_VAR_DECL1c(Allocator &al,
 
 #define VAR_DECL1c(vartype, varsym, trivia, l) \
     fn_VAR_DECL1c(p.m_a, vartype, varsym, trivia, l, p.diag)
+
+// `CHARACTER*len, name-list` (F2023 R723: char-selector is `* char-length
+// [,]`): the comma is permitted only after a `*` length selector and only
+// when the declaration has no `::`.
+ast_t* fn_VAR_DECL1d(Allocator &al,
+    ast_t *vartype, const Vec<var_sym_t> &varsym, ast_t *trivia,
+            Location l, LCompilers::diag::Diagnostics &diagnostics) {
+    bool star_length = false;
+    decl_attribute_t *attr = down_cast<decl_attribute_t>(vartype);
+    if (is_a<AttrType_t>(*attr)) {
+        AttrType_t *t = down_cast<AttrType_t>(attr);
+        if (t->m_type == decl_typeType::TypeCharacter) {
+            // `*(*)` is stored as a symbol; `*n` and `*(expr)` as a kind item
+            // that, unlike `(n)`, starts where the type starts.
+            star_length = t->m_sym == symbolType::DoubleAsterisk ||
+                (t->n_kind == 1 && t->m_kind[0].m_id == nullptr &&
+                 t->m_kind[0].loc.first == t->base.base.loc.first);
+        }
+    }
+    if (!star_length) {
+        diagnostics.add(LCompilers::diag::Diagnostic(
+            "a comma after the type is only allowed after a character length selector `*len`; use `::` to separate attributes",
+            LCompilers::diag::Level::Error, LCompilers::diag::Stage::Parser,
+            {LCompilers::diag::Label("", {vartype->loc})}));
+    }
+    return fn_VAR_DECL1c(al, vartype, varsym, trivia, l, diagnostics);
+}
 
 decl_attribute_t** VAR_DECL2b(Allocator &al,
             ast_t *xattr0) {
@@ -1225,13 +1297,23 @@ ast_t* parenthesis(Allocator &al, Location &loc, expr_t *op) {
         down_cast<decl_attribute_t>(vartype), nullptr, EXPRS(a), a.size())
 #define ARRAY_IN3(classtype, a, l) make_ArrayInitializer_t(p.m_a, l, \
         nullptr, name2char(classtype), EXPRS(a), a.size())
+// `[t(4) :: a, b]`: the type name is `classtype` and the derived-type-spec
+// with its type parameter values is `vartype`. The invalid `[type(t(4)) :: a]`
+// (ARRAY_IN2) has the same `vartype`, but no `classtype`.
+#define ARRAY_IN4(classtype, vartype, a, l) make_ArrayInitializer_t(p.m_a, l, \
+        down_cast<decl_attribute_t>(vartype), name2char(classtype), \
+        EXPRS(a), a.size())
 
 ast_t* implied_do_loop(Allocator &al, Location &loc,
         Vec<ast_t*> &ex_list,
         ast_t* i,
         ast_t* low,
         ast_t* high,
-        ast_t* incr) {
+        ast_t* incr, bool infer = false) {
+    if (infer) {
+        return make_InferImpliedDoLoop_t(al, loc, EXPRS(ex_list),
+            ex_list.size(), name2char(i), EXPR(low), EXPR(high), EXPR_OPT(incr));
+    }
     return make_ImpliedDoLoop_t(al, loc,
             EXPRS(ex_list), ex_list.size(),
             name2char(i),
@@ -1245,11 +1327,11 @@ ast_t* implied_do1(Allocator &al, Location &loc,
         ast_t* i,
         ast_t* low,
         ast_t* high,
-        ast_t* incr) {
+        ast_t* incr, bool infer = false) {
     Vec<ast_t*> v;
     v.reserve(al, 1);
     v.push_back(al, ex);
-    return implied_do_loop(al, loc, v, i, low, high, incr);
+    return implied_do_loop(al, loc, v, i, low, high, incr, infer);
 }
 
 ast_t* implied_do2(Allocator &al, Location &loc,
@@ -1258,12 +1340,12 @@ ast_t* implied_do2(Allocator &al, Location &loc,
         ast_t* i,
         ast_t* low,
         ast_t* high,
-        ast_t* incr) {
+        ast_t* incr, bool infer = false) {
     Vec<ast_t*> v;
     v.reserve(al, 2);
     v.push_back(al, ex1);
     v.push_back(al, ex2);
-    return implied_do_loop(al, loc, v, i, low, high, incr);
+    return implied_do_loop(al, loc, v, i, low, high, incr, infer);
 }
 
 ast_t* implied_do3(Allocator &al, Location &loc,
@@ -1273,7 +1355,7 @@ ast_t* implied_do3(Allocator &al, Location &loc,
         ast_t* i,
         ast_t* low,
         ast_t* high,
-        ast_t* incr) {
+        ast_t* incr, bool infer = false) {
     Vec<ast_t*> v;
     v.reserve(al, 2+ex_list.size());
     v.push_back(al, ex1);
@@ -1281,7 +1363,7 @@ ast_t* implied_do3(Allocator &al, Location &loc,
     for (size_t i=0; i<ex_list.size(); i++) {
         v.push_back(al, ex_list[i]);
     }
-    return implied_do_loop(al, loc, v, i, low, high, incr);
+    return implied_do_loop(al, loc, v, i, low, high, incr, infer);
 }
 
 #define IMPLIED_DO_LOOP1(ex, i, low, high, l) \
@@ -1339,13 +1421,32 @@ char *strptr2str_null(Allocator &al, const LCompilers::Str *s) {
         nullptr, EXPRS(labels), labels.size(), nullptr)
 
 
+// Reserves room for exactly `n` items; an empty list allocates nothing
+template <typename T>
+static inline void reserve_exact(Allocator &al, Vec<T> &v, size_t n) {
+    if (n == 0) {
+        v.from_pointer_n(nullptr, 0);
+    } else {
+        v.reserve(al, n);
+    }
+}
+
+static inline size_t count_keywords(const Vec<FnArg> &args) {
+    size_t n = 0;
+    for (auto &item : args) {
+        if (item.keyword) n++;
+    }
+    return n;
+}
+
 ast_t* SUBROUTINE_CALL0(Allocator &al, struct_member_t* mem, size_t n,
         const ast_t *id, const Vec<FnArg> &args,
         const Vec<ast_t*> &temp_args, Location &l) {
+    size_t n_kw = count_keywords(args);
     Vec<fnarg_t> v;
-    v.reserve(al, args.size());
+    reserve_exact(al, v, args.size() - n_kw);
     Vec<keyword_t> v2;
-    v2.reserve(al, args.size());
+    reserve_exact(al, v2, n_kw);
     for (auto &item : args) {
         if (item.keyword) {
             v2.push_back(al, item.kw);
@@ -1354,7 +1455,7 @@ ast_t* SUBROUTINE_CALL0(Allocator &al, struct_member_t* mem, size_t n,
         }
     }
     Vec<decl_attribute_t*> v3;
-    v3.reserve(al, temp_args.size());
+    reserve_exact(al, v3, temp_args.size());
     for (size_t i=0; i<temp_args.size(); i++) {
         v3.push_back(al, down_cast<decl_attribute_t>(temp_args[i]));
     }
@@ -1411,6 +1512,42 @@ ast_t* ALLOCATE_STMT0(Allocator &al,
         /*keyword_t* a_keywords*/ v2.p, /*size_t n_keywords*/ v2.size(), nullptr);
 }
 #define ALLOCATE_STMT(args, l) ALLOCATE_STMT0(p.m_a, args, l)
+// `allocate(t(*) :: a, b)`: as in `allocate(t(4) :: a, b)`, the type-spec
+// is the `start` of the first allocation, whose object is its `step`. Without
+// a first allocation object, as in `allocate(t(*) :: stat=i)`, the type-spec
+// is the `start` of an allocation with no object, which the semantics
+// reports.
+ast_t* ALLOCATE_STMT_TYPE_SPEC0(Allocator &al, ast_t *type_spec,
+        const Vec<FnArg> &args, Location &l) {
+    ast_t* allocate = ALLOCATE_STMT0(al, args, l);
+    Allocate_t* a = down_cast2<Allocate_t>(allocate);
+    expr_t* spec = down_cast<expr_t>(make_TypeSpec_t(al, type_spec->loc,
+        down_cast<decl_attribute_t>(type_spec)));
+    if (a->n_args > 0 && !a->m_args[0].m_start && a->m_args[0].m_end
+            && !a->m_args[0].m_step && a->m_args[0].m_label == 0) {
+        a->m_args[0].m_start = spec;
+        a->m_args[0].m_step = a->m_args[0].m_end;
+        a->m_args[0].m_end = nullptr;
+    } else {
+        Vec<fnarg_t> v;
+        v.reserve(al, a->n_args + 1);
+        fnarg_t arg;
+        arg.loc = type_spec->loc;
+        arg.m_start = spec;
+        arg.m_end = nullptr;
+        arg.m_step = nullptr;
+        arg.m_label = 0;
+        v.push_back(al, arg);
+        for (size_t i = 0; i < a->n_args; i++) {
+            v.push_back(al, a->m_args[i]);
+        }
+        a->m_args = v.p;
+        a->n_args = v.size();
+    }
+    return allocate;
+}
+#define ALLOCATE_STMT_TYPE_SPEC(type_spec, args, l) \
+        ALLOCATE_STMT_TYPE_SPEC0(p.m_a, type_spec, args, l)
 #define DEALLOCATE_STMT(args, l) DEALLOCATE_STMT1(p.m_a, args, l)
 
 char* def_op_to_str(Allocator &al, const LCompilers::Str &s) {
@@ -2090,7 +2227,13 @@ ast_t* BLOCK2(Allocator &al, const Location &l, trivia_t* a_trivia,
         /*a_orelse*/ IFSTMTS(p.m_a, whereblock), \
         /*n_orelse*/ 1, trivia_cast(trivia), nullptr)
 
-#define LIST_NEW(l) l.reserve(p.m_a, 4)
+// Most lists have one or two items. The memory of a list is never given
+// back, so lists of large items start with room for one item only.
+template <typename T>
+static inline void list_new(Allocator &al, Vec<T> &l) {
+    l.reserve(al, sizeof(T) > 16 ? 1 : 4);
+}
+#define LIST_NEW(l) list_new(p.m_a, l)
 #define LIST_ADD(l, x) l.push_back(p.m_a, x)
 #define PLIST_ADD(l, x) l.push_back(p.m_a, *x)
 
@@ -2137,9 +2280,9 @@ static inline void repeat_list_add(Vec<ast_t*> &v, Allocator &al,
 static inline bool split_omp_directive_word(const std::string &word,
         bool allow_end, std::vector<std::string> &words) {
     // `taskloop` comes before its prefix `task`
-    static const std::string keywords[] = {"distribute", "critical",
+    static const std::string keywords[] = {"distribute", "workshare", "critical",
         "parallel", "sections", "taskloop", "atomic", "master", "single",
-        "target", "teams", "task", "do"};
+        "target", "teams", "task", "simd", "do"};
     std::string name = word.substr(0, word.find('('));
     std::vector<std::string> parts;
     size_t pos = 0;
@@ -2198,15 +2341,22 @@ static inline ast_t* OMP_PRAGMA2(Allocator &al,
         m_end = true;
         construct_name = omp_stmt[i++];
     }
+    auto is_construct_keyword = [&construct_name](const std::string &w) {
+        return w == "do" || w == "sections" || w == "workshare" ||
+               w == "section" || w == "parallel" || w == "distribute" ||
+               (w == "simd" && construct_name != "declare");
+    };
     Vec<expr_t *> m_clauses; m_clauses.reserve(al, 1);
     for (; i < omp_stmt.size(); i++) {
-        if (omp_stmt[i] == "do" ||
-            omp_stmt[i] == "sections" ||
-            omp_stmt[i] == "workshare" ||
-            omp_stmt[i] == "section" ||
-                omp_stmt[i] == "parallel" ||
-                omp_stmt[i] == "distribute") {
+        if (m_clauses.size() == 0 && is_construct_keyword(omp_stmt[i])) {
             construct_name += " " + omp_stmt[i];
+        } else if (omp_stmt[i] == "," &&
+                (m_clauses.size() > 0 ||
+                    LCompilers::startswith(construct_name, "critical(")) &&
+                i + 1 < omp_stmt.size() && omp_stmt[i + 1] != "," &&
+                !is_construct_keyword(omp_stmt[i + 1])) {
+            // Optional comma separating OpenMP clauses (or after critical(name))
+            continue;
         } else {
             m_clauses.push_back(al, EXPR(make_String_t(al, loc,
                 LCompilers::s2c(al, omp_stmt[i]), nullptr)));
@@ -2245,7 +2395,7 @@ void add_ws_warning(const Location &loc,
                             LCompilers::diag::Level::Error, LCompilers::diag::Stage::Parser, {LCompilers::diag::Label("", {loc})}));
                 }
         } else if (end_token == yytokentype::KW_INTEGER) {
-                if (a_kind == 1 || a_kind == 2 || a_kind == 4 || a_kind == 8) {
+                if (a_kind == 1 || a_kind == 2 || a_kind == 4 || a_kind == 8 || a_kind == 16) {
                         std::string k = std::to_string(a_kind);
                         diagnostics.parser_style_label(
                         "Use integer(" + k + ") instead of integer*" + k,
@@ -2335,6 +2485,15 @@ static inline void drop_trailing_matching_continue(
     if (c->m_label == label) {
         const_cast<LCompilers::Vec<LCompilers::LFortran::AST::ast_t*>&>(body).n--;
     }
+}
+
+static inline ast_t* inferred_do_loop(Allocator &al, Location &loc,
+        ast_t* var, ast_t* start, ast_t* end, ast_t* increment,
+        ast_t* trivia, Vec<ast_t*> body, int64_t end_label) {
+    drop_trailing_matching_continue(body, end_label);
+    return make_InferDoLoop_t(al, loc, 0, nullptr, end_label,
+        name2char(var), EXPR(start), EXPR(end), EXPR_OPT(increment),
+        STMTS(body), body.size(), trivia_cast(trivia), nullptr, &var->loc);
 }
 
 #define DO1(trivia, body, end_label, l) ( \
@@ -2588,10 +2747,12 @@ ast_t* FUNCCALLORARRAY0(Allocator &al, const ast_t *id,
         const Vec<FnArg> &subargs,
         const Vec<ast_t*> &temp_args,
         Location &l) {
+    size_t n_kw = count_keywords(args);
+    size_t n_subkw = count_keywords(subargs);
     Vec<fnarg_t> v;
-    v.reserve(al, args.size());
+    reserve_exact(al, v, args.size() - n_kw);
     Vec<keyword_t> v2;
-    v2.reserve(al, args.size() + subargs.size());
+    reserve_exact(al, v2, n_kw + n_subkw);
     for (auto &item : args) {
         if (item.keyword) {
             v2.push_back(al, item.kw);
@@ -2600,7 +2761,7 @@ ast_t* FUNCCALLORARRAY0(Allocator &al, const ast_t *id,
         }
     }
     Vec<fnarg_t> v1;
-    v1.reserve(al, subargs.size());
+    reserve_exact(al, v1, subargs.size() - n_subkw);
     for (auto &item : subargs) {
         if (item.keyword) {
             v2.push_back(al, item.kw);
@@ -2609,7 +2770,7 @@ ast_t* FUNCCALLORARRAY0(Allocator &al, const ast_t *id,
         }
     }
     Vec<decl_attribute_t*> v3;
-    v3.reserve(al, temp_args.size());
+    reserve_exact(al, v3, temp_args.size());
     for (size_t i=0; i<temp_args.size(); i++) {
         v3.push_back(al, down_cast<decl_attribute_t>(temp_args[i]));
     }
@@ -3117,8 +3278,24 @@ ast_t* REQUIREMENT2(Allocator &al, const Location &l, char* a_name,
         VEC_CAST(attr, decl_attribute), attr.size(), name2char(id), \
         REDUCE_ARGS(p.m_a, namelist), namelist.size(), \
         trivia_cast(trivia))
-#define FINAL_NAME(name, trivia, l) make_FinalName_t(p.m_a, l, name2char(name), \
-        trivia_cast(trivia))
+// One FINAL statement may name several subroutines (F2018 R753). Each name
+// is the same FinalName node a one-name statement already produces, so
+// semantics registers every subroutine. Trailing trivia stays on the last
+// name; with one name that is the whole statement, as before.
+static inline Vec<ast_t*> final_subroutine_names(Allocator &al,
+        const Vec<ast_t*> &names, ast_t *trivia, const Location &l) {
+    Vec<ast_t*> out;
+    out.reserve(al, names.size());
+    for (size_t i = 0; i < names.size(); i++) {
+        ast_t *item_trivia = (i + 1 == names.size()) ? trivia : nullptr;
+        out.push_back(al, make_FinalName_t(al, l, name2char(names.p[i]),
+            trivia_cast(item_trivia)));
+    }
+    return out;
+}
+// Grammar rules pass the allocator through a macro, same as FINAL_NAME.
+#define FINAL_SUBROUTINE_NAMES(names, trivia, l) \
+    final_subroutine_names(p.m_a, names, trivia, l)
 #define PRIVATE(syms, trivia, l) make_Private_t(p.m_a, l, trivia_cast(trivia))
 
 #define CRITICAL(trivia, stmts, l) make_Critical_t(p.m_a, l, 0, nullptr, \
@@ -3160,9 +3337,9 @@ ast_t* REQUIREMENT2(Allocator &al, const Location &l, char* a_name,
         EXPR(COARRAY(p.m_a, id, empty5(), empty1(), coarray, l)), EXPR(e))
 
 #define FORMTEAM1(e, id, l) make_FormTeam_t(p.m_a, l, 0, \
-        EXPR(e), name2char(id), nullptr, 0, nullptr)
+        EXPR(e), EXPR(id), nullptr, 0, nullptr)
 #define FORMTEAM2(e, id, sync_stat, l) make_FormTeam_t(p.m_a, l, 0, EXPR(e), \
-        name2char(id), VEC_CAST(sync_stat, event_attribute), sync_stat.size(), nullptr)
+        EXPR(id), VEC_CAST(sync_stat, event_attribute), sync_stat.size(), nullptr)
 
 #define SYNCTEAM1(e, l) make_SyncTeam_t(p.m_a, l, 0, EXPR(e), nullptr, 0, nullptr)
 #define SYNCTEAM2(e, x, l) make_SyncTeam_t(p.m_a, l, 0, EXPR(e), \
@@ -3185,6 +3362,7 @@ void set_m_trivia(decl_stmt_t *s, trivia_t *trivia) {
         TRIVIA_SET(Allocate)
         TRIVIA_SET(Assign)
         TRIVIA_SET(Assignment)
+        TRIVIA_SET(InferAssignment)
         TRIVIA_SET(Associate)
         TRIVIA_SET(Backspace)
         TRIVIA_SET(Close)
@@ -3227,6 +3405,7 @@ void set_m_trivia(decl_stmt_t *s, trivia_t *trivia) {
         TRIVIA_SET(Critical)
         TRIVIA_SET(DoConcurrentLoop)
         TRIVIA_SET(DoLoop)
+        TRIVIA_SET(InferDoLoop)
         TRIVIA_SET(ForAll)
         TRIVIA_SET(If)
         TRIVIA_SET(IfArithmetic)
@@ -3257,7 +3436,34 @@ ast_t* set_trivia(Allocator &al, Location &l,
     }
 }
 
-#define NEWLINE(l) make_EndOfLine_t(p.m_a, l)
+// A list of separators that holds just one end of line is the common case,
+// and set_trivia() treats it like an empty list. Such a list is therefore
+// represented by a null pointer and allocates nothing: `item` is null for an
+// end of line. The end of line and the list are created only when another
+// separator follows; `first_loc` is then the location of that end of line.
+static inline Vec<ast_t*> sep_new(Allocator &al, ast_t *item) {
+    Vec<ast_t*> v;
+    if (item == nullptr) {
+        v.from_pointer_n(nullptr, 0);
+    } else {
+        v.reserve(al, 4);
+        v.push_back(al, item);
+    }
+    return v;
+}
+
+static inline Vec<ast_t*> sep_add(Allocator &al, Vec<ast_t*> v,
+        const Location &first_loc, ast_t *item, const Location &item_loc) {
+    if (v.p == nullptr) {
+        v.reserve(al, 4);
+        v.push_back(al, make_EndOfLine_t(al, first_loc));
+    }
+    if (item == nullptr) {
+        item = make_EndOfLine_t(al, item_loc);
+    }
+    v.push_back(al, item);
+    return v;
+}
 #define SEMICOLON(l) make_Semicolon_t(p.m_a, l)
 #define COMMENT(cmt, l) make_Comment_t(p.m_a, l, cmt.c_str(p.m_a))
 #define EOLCOMMENT(cmt, l) make_EOLComment_t(p.m_a, l, cmt.c_str(p.m_a))

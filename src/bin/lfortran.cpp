@@ -114,7 +114,7 @@ namespace lsi = LCompilers::LLanguageServer::Interface;
 #endif
 
 enum Backend {
-    llvm, c, cpp, x86, wasm, fortran, mlir
+    llvm, c, cpp, x86, wasm, fortran, mlir, lean
 };
 
 // The private directory of the intermediate files of this invocation: the
@@ -278,6 +278,10 @@ void section(const std::string &s)
     std::cout << color(LCompilers::style::bold) << color(LCompilers::fg::blue) << s << color(LCompilers::style::reset) << color(LCompilers::fg::reset) << std::endl;
 }
 
+// Used by the prompt to see if a cell is complete. The tokenizer's diagnostics
+// are not printed: the kernel reports the cell's diagnostics when it compiles
+// it, with its own options (a prompt that joined a kernel does not know
+// whether it preprocesses the cell, for example).
 int emit_tokens2(const std::string &input, std::vector<std::string>
     &tok_strings, std::vector<int> &toks, std::vector<LCompilers::LFortran::YYSTYPE>
     &stypes)
@@ -288,20 +292,6 @@ int emit_tokens2(const std::string &input, std::vector<std::string>
     Allocator al(64*1024*1024);
     LCompilers::diag::Diagnostics diagnostics;
     auto res = LCompilers::LFortran::tokens(al, input, diagnostics, &stypes, nullptr, false);
-    LCompilers::LocationManager lm;
-    {
-        LCompilers::LocationManager::FileLocations fl;
-        fl.in_filename = "input";
-        // The text is only quoted by the error rendering, which takes it from
-        // here; writing it to a file would clobber any `input` in the user's
-        // directory.
-        fl.source = input;
-        lm.files.push_back(fl);
-        lm.init_simple(input);
-        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
-    }
-    LCompilers::CompilerOptions cu;
-    std::cerr << diagnostics.render(lm, cu);
     if (res.ok) {
         toks = res.result;
     } else {
@@ -440,6 +430,10 @@ int prompt(bool verbose, const std::string &connect,
 
     // Before the line editor changes the terminal, which Ctrl-C restores
     LCompilers::LFortran::jupyter::handle_interrupt();
+#ifndef _WIN32
+    // READ input is read without blocking (Client::stdin_character).
+    std::setvbuf(stdin, nullptr, _IONBF, 0);
+#endif
     std::unique_ptr<LCompilers::LFortran::jupyter::Client> kernel;
     std::string connection_file = connect;
     try {
@@ -461,7 +455,8 @@ int prompt(bool verbose, const std::string &connect,
     std::vector<std::string> history;
     std::deque<char> pending_input;
     const LCompilers::LFortran::jupyter::Client::InputSource read_character = [&]() {
-        if (pending_input.empty()) return getchar();
+        if (pending_input.empty())
+            return LCompilers::LFortran::jupyter::Client::stdin_character();
         const int c = static_cast<unsigned char>(pending_input.front());
         pending_input.pop_front();
         return c;
@@ -484,8 +479,9 @@ int prompt(bool verbose, const std::string &connect,
         std::string input;
         try {
             // The terminal is in raw mode only while a line is edited, so
-            // that the cell can read the terminal as usual (#15284).
-            Terminal term(true, false, &pending_input);
+            // that the cell can read the terminal as usual (#15284). The
+            // editor reads Ctrl-C as a key there (not on Windows).
+            Terminal term(true, true, &pending_input);
             input = prompt0(term, ">>> ", history, iscomplete, character_width, events);
         } catch (const PromptDisconnected &) {
             std::cerr << "error: the kernel has stopped" << std::endl;
@@ -497,6 +493,8 @@ int prompt(bool verbose, const std::string &connect,
         }
         // A READ ended by Ctrl-D in an earlier cell must not end later READs
         clearerr(stdin);
+        // Ctrl-C discards the line being edited, as in IPython
+        if (input.size() == 1 && input[0] == CTRL_KEY('c')) continue;
         if (input.size() == 1 && input[0] == CTRL_KEY('d')) {
             std::cout << std::endl;
             std::cout << "Exiting." << std::endl;
@@ -525,32 +523,26 @@ int prompt(bool verbose, const std::string &connect,
 int emit_prescan(const std::string &infile, CompilerOptions &compiler_options)
 {
     std::string input = read_file_ok(infile);
+    LCompilers::FortranEvaluator fe(compiler_options);
     LCompilers::LocationManager lm;
+    LCompilers::diag::Diagnostics diagnostics;
     {
         LCompilers::LocationManager::FileLocations fl;
         fl.in_filename = infile;
         lm.files.push_back(fl);
         lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
     }
-
-    std::vector<std::filesystem::path> include_dirs;
-    include_dirs.push_back(LCompilers::parent_path(lm.files.back().in_filename));
-    include_dirs.insert(include_dirs.end(),
-                          compiler_options.po.include_dirs.begin(),
-                          compiler_options.po.include_dirs.end());
-    LCompilers::diag::Diagnostics diagnostics;
-    LCompilers::Result<std::string> prescan_res = LCompilers::LFortran::prescan(input, lm,
-        compiler_options.fixed_form, compiler_options.openmp, include_dirs,
-        diagnostics);
-    if (!prescan_res.ok) {
-        std::cerr << diagnostics.render(lm, compiler_options);
+    LCompilers::Result<std::string> r = fe.get_prescan(input, lm, diagnostics);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!r.ok) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
         return 1;
     }
-    std::cout << prescan_res.result << std::endl;
+    std::cout << r.result << std::endl;
     return 0;
 }
 
-int emit_tokens(const std::string &infile, bool line_numbers, const CompilerOptions &compiler_options)
+int emit_tokens(const std::string &infile, bool line_numbers, CompilerOptions &compiler_options)
 {
     std::string input = read_file_ok(infile);
     // Src -> Tokens
@@ -558,32 +550,30 @@ int emit_tokens(const std::string &infile, bool line_numbers, const CompilerOpti
     std::vector<int> toks;
     std::vector<LCompilers::LFortran::YYSTYPE> stypes;
     std::vector<LCompilers::Location> locations;
+    LCompilers::FortranEvaluator fe(compiler_options);
     LCompilers::diag::Diagnostics diagnostics;
     LCompilers::LocationManager lm;
     {
         LCompilers::LocationManager::FileLocations fl;
         fl.in_filename = infile;
         lm.files.push_back(fl);
+        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
     }
-    if (compiler_options.prescan || compiler_options.fixed_form) {
-        std::vector<std::filesystem::path> include_dirs;
-        include_dirs.push_back(LCompilers::parent_path(lm.files.back().in_filename));
-        include_dirs.insert(include_dirs.end(),
-                            compiler_options.po.include_dirs.begin(),
-                            compiler_options.po.include_dirs.end());
-        LCompilers::Result<std::string> prescan_res = LCompilers::LFortran::prescan(input, lm,
-            compiler_options.fixed_form, compiler_options.openmp, include_dirs,
-            diagnostics);
-        if (!prescan_res.ok) {
-            std::cerr << diagnostics.render(lm, compiler_options);
-            return 1;
-        }
-        input = prescan_res.result;
+    LCompilers::Result<std::string> prescan_res = fe.get_prescan(input, lm,
+        diagnostics);
+    if (!prescan_res.ok) {
+        std::cerr << diagnostics.render(lm, compiler_options);
+        return 1;
+    }
+    input = prescan_res.result;
+    if (lm.files.back().out_start.empty()) {
+        // Neither the C preprocessor nor the prescanner ran, so the tokens are
+        // read from the original text.
+        lm.init_simple(input);
     }
     auto res = LCompilers::LFortran::tokens(al, input, diagnostics, &stypes, &locations,
-        compiler_options.fixed_form, compiler_options.continue_compilation);
-    lm.init_simple(input);
-    lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
+        compiler_options.fixed_form, compiler_options.continue_compilation,
+        compiler_options.c_preprocessor);
     std::cerr << diagnostics.render(lm, compiler_options);
     if (res.ok) {
         toks = res.result;
@@ -1002,6 +992,65 @@ int emit_julia(const std::string &infile, CompilerOptions &compiler_options)
     }
 }
 
+int emit_lean_exec(const std::string &infile, const std::string &outfile,
+        bool to_file, CompilerOptions &compiler_options)
+{
+    std::string input = read_file_ok(infile);
+
+    LCompilers::FortranEvaluator fe(compiler_options);
+    LCompilers::LocationManager lm;
+    LCompilers::diag::Diagnostics diagnostics;
+    {
+        LCompilers::LocationManager::FileLocations fl;
+        fl.in_filename = infile;
+        lm.files.push_back(fl);
+        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
+    }
+    LCompilers::Result<std::string> lean = fe.get_lean_exec(input, lm, diagnostics,
+        std::filesystem::path(infile).filename().string());
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!lean.ok) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 1;
+    }
+    if (!to_file) {
+        std::cout << lean.result;
+        return 0;
+    }
+    std::ofstream out(outfile);
+    if (!out) {
+        std::cerr << "error: could not write '" << outfile << "'\n";
+        return 1;
+    }
+    out << lean.result;
+    return 0;
+}
+
+int emit_lean(const std::string &infile, CompilerOptions &compiler_options)
+{
+    std::string input = read_file_ok(infile);
+
+    LCompilers::FortranEvaluator fe(compiler_options);
+    LCompilers::LocationManager lm;
+    LCompilers::diag::Diagnostics diagnostics;
+    {
+        LCompilers::LocationManager::FileLocations fl;
+        fl.in_filename = infile;
+        lm.files.push_back(fl);
+        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
+    }
+    LCompilers::Result<std::string> lean = fe.get_lean(input, lm, diagnostics,
+        std::filesystem::path(infile).filename().string());
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (lean.ok) {
+        std::cout << lean.result;
+        return 0;
+    } else {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 1;
+    }
+}
+
 int emit_fortran(const std::string &infile, LCompilers::PassManager& pass_manager, CompilerOptions &compiler_options) {
     std::string input = read_file_ok(infile);
 
@@ -1108,7 +1157,14 @@ int save_mod_files(const LCompilers::ASR::TranslationUnit_t &u,
             LCompilers::diag::Diagnostics diagnostics;
             LCOMPILERS_ASSERT(LCompilers::asr_verify(*tu, true, diagnostics));
 
-            std::string modfile_binary = LCompilers::save_modfile(*tu, lm);
+            bool omit_function_bodies = compiler_options.po.separate_compilation
+                && !compiler_options.po.gpu_offload_metal
+                && !compiler_options.po.gpu_offload_cuda
+                && !compiler_options.po.gpu_offload_hip
+                && !m->m_intrinsic
+                && !m->m_has_submodules
+                && !m->m_parent_module;
+            std::string modfile_binary = LCompilers::save_modfile(*tu, lm, omit_function_bodies);
 
             m->m_symtab->parent = orig_symtab;
 
@@ -1713,6 +1769,81 @@ std::string get_c_compiler(const std::string &default_compiler)
     return default_compiler;
 }
 
+bool dir_has_openmp_lib(const std::filesystem::path &dir,
+        LCompilers::Platform platform)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return false;
+    }
+    auto has_file = [&](const char *name) {
+        std::error_code f_ec;
+        return std::filesystem::exists(dir / name, f_ec);
+    };
+    if (platform == LCompilers::Platform::macOS_Intel
+            || platform == LCompilers::Platform::macOS_ARM
+            || platform == LCompilers::Platform::macOS_PowerPC) {
+        return has_file("libomp.dylib") || has_file("libomp.a");
+    }
+    if (platform == LCompilers::Platform::Windows) {
+        return has_file("libomp.lib");
+    }
+    return has_file("libomp.so") || has_file("libomp.a");
+}
+
+std::string resolve_openmp_lib_dir(const std::string &explicit_dir,
+        const std::string &runtime_library_dir,
+        LCompilers::Platform platform)
+{
+    if (!explicit_dir.empty()) {
+        return explicit_dir;
+    }
+    if (const char *env_dir = std::getenv("LFORTRAN_OPENMP_LIB_DIR")) {
+        if (env_dir[0] != '\0') {
+            return std::string(env_dir);
+        }
+    }
+
+    std::vector<std::filesystem::path> candidates;
+    if (const char *omp_root = std::getenv("OpenMP_ROOT")) {
+        if (omp_root[0] != '\0') {
+            std::filesystem::path root(omp_root);
+            candidates.push_back(root / "lib");
+            candidates.push_back(root / "lib64");
+        }
+    }
+    if (const char *conda = std::getenv("CONDA_PREFIX")) {
+        if (conda[0] != '\0') {
+            std::filesystem::path prefix(conda);
+            if (platform == LCompilers::Platform::Windows) {
+                candidates.push_back(prefix / "Library" / "lib");
+            } else {
+                candidates.push_back(prefix / "lib");
+            }
+        }
+    }
+    if (!runtime_library_dir.empty()) {
+        std::filesystem::path rt_dir(runtime_library_dir);
+        candidates.push_back(rt_dir);
+        // Installed layout: <prefix>/share/lfortran/lib -> <prefix>/lib
+        candidates.push_back((rt_dir / ".." / ".." / ".." / "lib").lexically_normal());
+    }
+    if (platform == LCompilers::Platform::macOS_Intel
+            || platform == LCompilers::Platform::macOS_ARM
+            || platform == LCompilers::Platform::macOS_PowerPC) {
+        candidates.push_back("/opt/homebrew/opt/libomp/lib");
+        candidates.push_back("/usr/local/opt/libomp/lib");
+        candidates.push_back("/opt/local/lib/libomp");
+    }
+
+    for (const auto &dir : candidates) {
+        if (dir_has_openmp_lib(dir, platform)) {
+            return dir.string();
+        }
+    }
+    return "";
+}
+
 int compile_to_object_file_cpp(const std::string &infile,
         const std::string &outfile, bool verbose,
         bool assembly, bool kokkos, const std::string &rtlib_header_dir,
@@ -1995,12 +2126,27 @@ int compile_to_binary_fortran(const std::string &infile,
 
     std::string cmd = "gfortran -fno-backtrace -o " + quote_path(outfile)
         + " -c " + quote_path(in_file);
+    if (!compiler_options.po.mod_files_dir.empty()) {
+        cmd += " -J " + quote_path(compiler_options.po.mod_files_dir.string());
+    }
     int err = system(cmd.c_str());
     if (err) {
         std::cout << "The command '" + cmd + "' failed." << std::endl;
         return 11;
     }
     return 0;
+}
+
+static bool check_external_linker_options(const std::string &linker_crt,
+        const std::string &sysroot)
+{
+    if (linker_crt.empty() && sysroot.empty()) {
+        return true;
+    }
+    std::cerr << "error: " << (linker_crt.empty() ? "--sysroot=" + sysroot
+                                                  : "--linker-crt=" + linker_crt)
+              << " is only supported with the built-in Linux ELF LLD linker\n";
+    return false;
 }
 
 // infile is an object file
@@ -2015,7 +2161,9 @@ int link_executable(const std::vector<std::string> &infiles,
     const std::vector<std::string> &libraries,
     const std::vector<std::string> &linker_flags,
     const std::vector<std::string> &emscripten_settings,
-    CompilerOptions &compiler_options)
+    CompilerOptions &compiler_options,
+    const std::string &linker_crt,
+    const std::string &sysroot)
 {
     /*
     The `gcc` line for dynamic linking that is constructed below:
@@ -2121,12 +2269,24 @@ int link_executable(const std::vector<std::string> &infiles,
         std::vector<std::string> lld_extra_objects;
         std::vector<std::string> lld_extra_libs;
         std::string lld_runtime_lib = "lfortran_runtime";
+        std::string resolved_openmp_lib_dir;
+        if (compiler_options.openmp) {
+            resolved_openmp_lib_dir = resolve_openmp_lib_dir(
+                compiler_options.openmp_lib_dir, runtime_library_dir,
+                compiler_options.platform);
+        }
         if (t == "x86_64-pc-windows-msvc") {
             compile_cmd = "link /NOLOGO /OUT:" + outfile + " ";
             for (auto &s : infiles) {
                 compile_cmd += quote_path(s) + " ";
             }
             compile_cmd += runtime_library_dir + "\\lfortran_runtime_static.lib";
+            if (compiler_options.openmp) {
+                if (!resolved_openmp_lib_dir.empty()) {
+                    compile_cmd += " /LIBPATH:" + quote_path(resolved_openmp_lib_dir);
+                }
+                compile_cmd += " libomp.lib";
+            }
             run_cmd = outfile;
         } else if (LCompilers::startswith(t, "wasm")) {
             std::string CC, options, runtime_lib;
@@ -2222,12 +2382,15 @@ int link_executable(const std::vector<std::string> &infiles,
             }
             compile_cmd += " -l" + runtime_lib + " -lm";
             lld_runtime_lib = runtime_lib;
-            if (compiler_options.openmp && CC.find("clang" ) != std::string::npos) {
-                std::string openmp_shared_library = compiler_options.openmp_lib_dir;
-                std::string omp_cmd =  " -L" + openmp_shared_library + " -Wl,-rpath," + openmp_shared_library + " -lomp";
-                if (!openmp_shared_library.empty()) {
-                    compile_cmd += omp_cmd;
+            if (compiler_options.openmp) {
+                if (!resolved_openmp_lib_dir.empty()) {
+                    std::string quoted_omp_dir = quote_path(resolved_openmp_lib_dir);
+                    compile_cmd += " -L" + quoted_omp_dir;
+                    if (!static_executable) {
+                        compile_cmd += " -Wl,-rpath," + quoted_omp_dir;
+                    }
                 }
+                compile_cmd += " -lomp";
             }
             if (compiler_options.gpu_backend == "metal") {
                 // Compile the Metal runtime and link it
@@ -2336,7 +2499,8 @@ int link_executable(const std::vector<std::string> &infiles,
                     // approximations of division, square root and the
                     // transcendental functions, as the host code does (the
                     // fast-math flags of asr_to_llvm.cpp).
-                    bool device_fast_math = compiler_options.po.fast
+                    bool device_fast_math =
+                        compiler_options.po.assume_no_runtime_errors()
                         && !compiler_options.po.no_fast_math
                         && !emulate_cpu && !hip;
                     std::string cuda_kernel_cmd = device_cc + " -c -O2"
@@ -2515,14 +2679,17 @@ int link_executable(const std::vector<std::string> &infiles,
             && !device_driver_links
             && compiler_options.gpu_backend != "metal"
             && lld_selected(t, host_triple, requested_linker);
+        if (!use_lld && !check_external_linker_options(linker_crt, sysroot)) {
+            return 10;
+        }
         int err = 0;
         if (use_lld) {
 #ifdef HAVE_LFORTRAN_LLD
             err = link_with_lld(infiles, lld_extra_objects, outfile,
                 runtime_library_dir, lld_runtime_lib, static_executable,
                 shared_executable, verbose, lib_dirs, libraries, linker_flags,
-                lld_extra_libs, compiler_options.openmp_lib_dir,
-                compiler_options.openmp, t);
+                lld_extra_libs, resolved_openmp_lib_dir,
+                compiler_options.openmp, t, linker_crt, sysroot);
 #else
             err = 1;
 #endif
@@ -2544,6 +2711,12 @@ int link_executable(const std::vector<std::string> &infiles,
             std::cerr << "Also, if required use --linker-path=<PATH>, "
                 "where PATH has location to look for the linker "
                 "executable" << std::endl;
+            if (compiler_options.openmp) {
+                std::cerr << "Tip: If the OpenMP runtime library (libomp) "
+                    "could not be found, specify its directory with "
+                    "--openmp-lib-dir=<PATH> or set the environment variable "
+                    "`export LFORTRAN_OPENMP_LIB_DIR=<PATH>`" << std::endl;
+            }
             return 10;
         }
 
@@ -2558,8 +2731,11 @@ int link_executable(const std::vector<std::string> &infiles,
             cmd += "llvm-dwarfdump --debug-line " + outfile + " > ";
 #endif
             std::string dwarf_scripts_path = LCompilers::LFortran::get_dwarf_scripts_dir();
+            // `--keep-paths`: the runtime stacktrace prints these file
+            // names (e.g. of INCLUDE files) as recorded in the line table,
+            // relative to the directory of the compilation
             cmd += file_name + "_ldd.txt && (" + dwarf_scripts_path + "/dwarf_convert.py "
-                + file_name + "_ldd.txt " + file_name + "_lines.txt "
+                + "--keep-paths " + file_name + "_ldd.txt " + file_name + "_lines.txt "
                 + file_name + "_lines.dat && " + dwarf_scripts_path + "/dat_convert.py "
                 + file_name + "_lines.dat)";
             int status = system(cmd.c_str());
@@ -2619,6 +2795,11 @@ int link_executable(const std::vector<std::string> &infiles,
             post_options += "-L" + kokkos_libdir + " -lkokkoscontainers "
                 + "-lkokkoscore -ldl" + " -Wl,-rpath," + kokkos_libdir;
         }
+        std::string base_path = "\"" + runtime_library_dir + "\"";
+        std::string runtime_lib = "lfortran_runtime";
+        if (static_executable) {
+            runtime_lib = "lfortran_runtime_static";
+        }
         std::string cmd = CXX + options + " -o " + outfile + " ";
         for (auto &s : infiles) {
             cmd += quote_path(s) + " ";
@@ -2626,7 +2807,11 @@ int link_executable(const std::vector<std::string> &infiles,
         if(!extra_library_flags.empty()) {
             cmd += extra_library_flags + " ";
         }
-        cmd += " " + post_options + " -lm";
+        cmd += " -L" + base_path + " -Wl,-rpath," + base_path;
+        if (!extra_linker_flags.empty()) {
+            cmd += extra_linker_flags;
+        }
+        cmd += " -l" + runtime_lib + " " + post_options + " -lm";
         if (verbose) {
             std::cout << cmd << std::endl;
         }
@@ -2726,17 +2911,15 @@ int emit_c_preprocessor(const std::string &infile, CompilerOptions &compiler_opt
     }
     LCompilers::diag::Diagnostics diagnostics;
     LCompilers::Result<std::string> res = cpp.run(input, lm, cpp.macro_definitions, diagnostics);
-    std::string s;
-    if (res.ok) {
-        s = res.result;
-    } else {
-        s = diagnostics.render(lm, compiler_options);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!res.ok) {
+        return 1;
     }
     if(!compiler_options.arg_o.empty()) {
         std::ofstream fout(compiler_options.arg_o);
-        fout << s;
+        fout << res.result;
     } else {
-        std::cout << s;
+        std::cout << res.result;
     }
     return 0;
 }
@@ -2916,7 +3099,8 @@ int main_app(int argc, char *argv[]) {
                 opts.show_document_symbols || opts.show_errors ||
                 opts.show_mlir || opts.show_llvm_from_mlir ||
                 opts.show_asm || opts.show_wat || opts.show_cpp ||
-                opts.show_c || opts.show_julia || opts.show_fortran ||
+                opts.show_c || opts.show_julia || opts.show_lean ||
+                opts.show_fortran ||
                 compiler_options.po.dump_all_passes ||
                 compiler_options.po.dump_fortran) {
             std::cerr << "error: this frontend-only or non-LLVM output option "
@@ -2943,19 +3127,27 @@ int main_app(int argc, char *argv[]) {
     bool has_cpu_selection = !compiler_options.march.empty()
             || !compiler_options.mcpu.empty()
             || !compiler_options.mtune.empty();
+    bool has_code_model = compiler_options.code_model
+            != LCompilers::CodeModel::Default;
     if (has_cpu_selection && !uses_llvm_target) {
         std::cerr << "`--march`, `--mcpu`, and `--mtune` require an LLVM-based backend"
                   << std::endl;
         return 1;
     }
     if (uses_llvm_target && (!compiler_options.target.empty()
-            || has_cpu_selection || compiler_options.po.fast)) {
+            || has_cpu_selection || has_code_model || compiler_options.po.fast)) {
         try {
             LCompilers::resolve_llvm_target_config(compiler_options);
         } catch (const LCompilers::LCompilersException &e) {
             std::cerr << e.msg() << std::endl;
             return 1;
         }
+    }
+#else
+    if (compiler_options.code_model != LCompilers::CodeModel::Default) {
+        std::cerr << "`--mcmodel` requires the LLVM backend to be enabled. Recompile with `WITH_LLVM=yes`."
+                  << std::endl;
+        return 1;
     }
 #endif
 
@@ -3086,8 +3278,10 @@ int main_app(int argc, char *argv[]) {
         backend = Backend::fortran;
     } else if (opts.arg_backend == "mlir") {
         backend = Backend::mlir;
+    } else if (opts.arg_backend == "lean") {
+        backend = Backend::lean;
     } else {
-        std::cerr << "The backend must be one of: llvm, cpp, x86, wasm, fortran, mlir." << std::endl;
+        std::cerr << "The backend must be one of: llvm, c, cpp, x86, wasm, fortran, mlir, lean." << std::endl;
         return 1;
     }
 
@@ -3148,6 +3342,8 @@ int main_app(int argc, char *argv[]) {
         outfile = basename.replace_extension(".wat").string();
     } else if (opts.show_julia) {
         outfile = basename.replace_extension(".jl").string();
+    } else if (opts.show_lean) {
+        outfile = basename.replace_extension(".lean").string();
     } else {
         #ifdef _WIN32
             outfile = basename.replace_extension(".exe").string();
@@ -3241,6 +3437,26 @@ int main_app(int argc, char *argv[]) {
     }
     if (opts.show_julia) {
         return emit_julia(opts.arg_file, compiler_options);
+    }
+    if (opts.show_lean) {
+        return emit_lean(opts.arg_file, compiler_options);
+    }
+    // Some backends finish the executable without entering link_executable.
+    if (backend != Backend::llvm && backend != Backend::mlir && !opts.arg_c && !opts.arg_S
+            && !check_external_linker_options(opts.linker_crt, opts.sysroot)) {
+        return 10;
+    }
+    if (backend == Backend::lean) {
+        if (opts.arg_files.size() > 1) {
+            std::cerr << "error: --backend=lean accepts a single input file\n";
+            return 1;
+        }
+        if (opts.arg_c || opts.arg_S) {
+            std::cerr << "error: --backend=lean cannot be combined with -c or -S\n";
+            return 1;
+        }
+        bool to_file = !compiler_options.arg_o.empty();
+        return emit_lean_exec(opts.arg_file, outfile, to_file, compiler_options);
     }
     if (opts.show_gpu_kernel_source) {
         return emit_gpu_kernel_source(opts.arg_file, lfortran_pass_manager,
@@ -3366,7 +3582,7 @@ int main_app(int argc, char *argv[]) {
 #endif
             } else if (backend == Backend::cpp) {
                 err = compile_to_object_file_cpp(arg_file, tmp_o, opts.arg_v, false,
-                        true, rtlib_header_dir, compiler_options, true, &found_main);
+                        true, rtlib_c_header_dir, compiler_options, true, &found_main);
             } else if (backend == Backend::c) {
                 err = compile_to_object_file_c(arg_file, tmp_o, opts.arg_v,
                         false, rtlib_c_header_dir, lfortran_pass_manager, compiler_options, true, &found_main);
@@ -3419,7 +3635,7 @@ int main_app(int argc, char *argv[]) {
         int status_code = err_ + link_executable(object_files, outfile, compiler_options.time_report, runtime_library_dir,
                 backend, opts.static_link, opts.shared_link, opts.linker, opts.linker_path, true,
                 opts.arg_v, opts.arg_L, opts.arg_l, opts.linker_flags,
-                opts.emscripten_settings, compiler_options);
+                opts.emscripten_settings, compiler_options, opts.linker_crt, opts.sysroot);
         auto end_time = std::chrono::high_resolution_clock::now();
         if (compiler_options.time_report) {
             int64_t total_time = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();

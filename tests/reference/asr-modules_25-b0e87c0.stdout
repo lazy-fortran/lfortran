@@ -128,8 +128,8 @@
                                     []
                                     ()
                                     Private
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             toml_character_tokenizer:
@@ -151,7 +151,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -199,6 +199,7 @@
                                     ()
                                     4 toml_tokenizer
                                     []
+                                    ()
                                 ),
                             toml_tokenizer:
                                 (ExternalSymbol
@@ -501,7 +502,7 @@
                                                     (Logical 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -535,6 +536,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             toml_tokenizer:
                                 (Struct
@@ -580,7 +582,7 @@
                                                     )
                                                     8 toml_table
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -633,6 +635,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             toml_tokenizer_:
                                 (Struct
@@ -660,6 +663,7 @@
                                     ()
                                     8 toml_tokenizer
                                     []
+                                    ()
                                 )
                         })
                     tomlf_de_tokenizer_25

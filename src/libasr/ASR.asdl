@@ -18,7 +18,7 @@ symbol
     | GenericProcedure(symbol_table parent_symtab, identifier name, symbol* procs, access access)
     | CustomOperator(symbol_table parent_symtab, identifier name, symbol* procs, access access)
     | ExternalSymbol(symbol_table parent_symtab, identifier name, symbol external, identifier module_name, identifier* scope_names, identifier original_name, access access)
-    | Struct(symbol_table symtab, identifier name, ttype struct_signature, identifier* dependencies, identifier* members, identifier* member_functions, abi abi, access access, bool is_packed, bool is_abstract, bool is_sequence, call_arg* initializers, expr? alignment, symbol? parent, identifier* kind_params)
+    | Struct(symbol_table symtab, identifier name, ttype struct_signature, identifier* dependencies, identifier* members, identifier* member_functions, abi abi, access access, bool is_packed, bool is_abstract, bool is_sequence, call_arg* initializers, expr? alignment, symbol? parent, identifier* kind_params, symbol? kind_template)
     | Enum(symbol_table symtab, identifier name, identifier* dependencies, identifier* members, abi abi, access access, enumtype enum_value_type, ttype type, symbol? parent)
     | Union(symbol_table symtab, identifier name, identifier* dependencies, identifier* members, abi abi, access access, call_arg* initializers, symbol? parent)
     -- A Local integer Variable of Default storage whose symbolic_value is not
@@ -79,8 +79,10 @@ stmt
     -- assigned as the variable of an intrinsic assignment.
     | Assignment(expr target, expr value, stmt? overloaded, bool realloc_lhs, bool move_allocation, bool new_target, bool new_allocation)
     -- The run-time shape check of an array assignment: `checks` are the
-    -- extents it compares, in that order (see array_extent_check)
-    | DebugCheckArrayBounds(expr target, expr* components, array_extent_check* checks, bool move_allocation)
+    -- extents it compares, in that order (see array_extent_check).
+    -- `scalar_rhs` is true when the RHS is scalar (allocation-only check;
+    -- automatic LHS reallocation does not apply).
+    | DebugCheckArrayBounds(expr target, expr* components, array_extent_check* checks, bool move_allocation, bool scalar_rhs)
     -- Pointer assignment `target => value`. A target that is an array
     -- section of a pointer gives the bounds of the pointer: `form` is
     -- PointerBoundsSpec for a bounds-spec-list (`p(lb:) => a`: only the
@@ -126,7 +128,12 @@ stmt
     | SyncMemory(expr? stat, expr? errmsg)
     | SyncTeam(expr team, expr? stat, expr? errmsg)
     | FormTeam(expr team_number, expr team, expr? new_index, expr? stat, expr? errmsg)
-    | ChangeTeam(expr team, expr? stat, expr? errmsg, stmt* body, expr? end_stat, expr? end_errmsg)
+    -- A CHANGE TEAM construct. Each of its coarray associations names an
+    -- associate name and the coarray it is associated with while the
+    -- construct runs. The associate names are construct entities: they are
+    -- declared in the Block whose body is this statement, and the selectors
+    -- in the scopes that enclose it.
+    | ChangeTeam(identifier? name, expr team, coarray_association* coarray_associations, expr? stat, expr? errmsg, stmt* body, expr? end_stat, expr? end_errmsg)
     | ListAppend(expr a, expr ele)
     | AssociateBlockCall(symbol m)
     | SelectType(expr selector, identifier? assoc_name, type_stmt* body, stmt* default)
@@ -207,6 +214,9 @@ stmt
     -- (to pass a reference on to the frame of a nested host). Only the
     -- address is stored: nothing is copied.
     | BindReference(expr reference, expr variable)
+    -- Relaxed atomic addition to an aligned host scalar. The caller supplies
+    -- synchronization for other memory (e.g. the join of an OpenMP region).
+    | AtomicAdd(expr target, expr increment)
 
 expr
     = IfExp(expr test, expr body, expr orelse, ttype type, expr? value)
@@ -340,7 +350,9 @@ expr
     | GpuAtomicFetchAdd(expr target, expr increment, ttype type, expr? value)
     | GpuLaneIndex(ttype type, expr? value)
     | GpuLaneBroadcast(expr arg, ttype type, expr? value)
-    | GpuLaneReduce(expr arg, reduction_op op, ttype type, expr? value)
+    -- `width`: zero combines the lanes of the iteration; a power of two up to
+    -- a SIMD-group combines each group of that many consecutive lanes.
+    | GpuLaneReduce(expr arg, reduction_op op, int width, ttype type, expr? value)
 
 ttype
     = Integer(int kind)
@@ -378,6 +390,8 @@ cast_kind = RealToInteger | IntegerToReal | LogicalToReal | RealToReal | Integer
 -- `NonExtensible` is a plain `deferred type ::` with no attribute.
 deferred_type_attr = NonExtensible | Extensible | Abstract
 cptr_kind = CPointer | CFunPointer | CPtrUnspecified
+-- Association is a construct-local data alias bound once by Associate.
+-- It owns no storage and confers neither POINTER nor ALLOCATABLE.
 -- Caller-provided storage for a function result lowered to a dummy argument.
 -- A Variable of HostAssociated storage has no storage of its own: it denotes
 -- the variable designated by its symbolic_value, a StructInstanceMember of a
@@ -385,7 +399,13 @@ cptr_kind = CPointer | CFunPointer | CPtrUnspecified
 -- of its host in a thunk, see nested_vars), bound on entry before
 -- any other declaration of the procedure is evaluated, like a dummy argument
 -- associated by reference. Its type is that of the designated variable.
-storage_type = Default | Save | Parameter | Threadprivate | ResultArgument | HostAssociated
+-- A Variable of TemporaryValue storage is a local compiler temporary that
+-- holds a copy of a value rather than a Fortran variable of its own, such as
+-- the parenthesized value `(x2)` of a defined assignment (F2023 15.4.3.4.3).
+-- Its storage lasts as long as its scope like Default storage, and its owned
+-- memory is freed on deallocation and at scope exit, without invoking user
+-- FINAL subroutines (F2018 7.5.6.3).
+storage_type = Default | Save | Parameter | Threadprivate | Association | ResultArgument | HostAssociated | TemporaryValue
 -- How a CommonBlock view provides the block's storage: a Tentative view
 -- gives no initial value, an Initialized one gives initial values (even all
 -- zero ones) through its variables, and an External one (in a module read
@@ -452,10 +472,13 @@ tbind = Bind(string lang, string name)
 array_extent_check = (int left, int right, int dim, expr left_extent, expr right_extent)
 array_index = (expr? left, expr? right, expr? step)
 coarray_index = (expr? index, codimension_type star)
+-- `associate_name` is a Var of a coarray of its own codimensions, and
+-- `selector` a Var of the coarray it is associated with (see ChangeTeam).
+coarray_association = (expr associate_name, expr selector)
 do_loop_head = (expr? v, expr? start, expr? end, expr? increment)
 case_stmt = CaseStmt(expr* test, stmt* body, bool fall_through) | CaseStmt_Range(expr? start, expr? end, stmt* body)
 type_stmt = TypeStmtName(symbol sym, stmt* body) | ClassStmt(symbol sym, stmt* body) | TypeStmtType(ttype type, stmt* body)
-rank_stmt = RankExpr(expr rank, stmt* body)
+rank_stmt = RankExpr(expr rank, stmt* body) | RankStar(stmt* body)
 enumtype = IntegerConsecutiveFromZero | IntegerUnique | IntegerNotUnique | NonInteger
 require_instantiation = Require(identifier name, identifier* args)
 pointer_bounds_form = NoPointerBounds | PointerBoundsSpec | PointerBoundsRemapping
@@ -471,7 +494,7 @@ arraybound = LBound | UBound
 arraystorage = RowMajor | ColMajor
 string_format_kind = FormatFortran | FormatFortranLeadingBlank | FormatC | FormatPythonPercent | FormatPythonFString | FormatPythonFormat
 
-omp_region_type = Parallel | Do | ParallelDo | Sections | Section | ParallelSections | Critical | Atomic | Barrier | Single | Master | Task | Taskwait | Taskloop | Simd | Teams | Distribute | TeamsDistribute | DistributeParallelDo | Target | TargetData
+omp_region_type = Parallel | Do | ParallelDo | Sections | Section | ParallelSections | Critical | Atomic | Barrier | Single | Master | Task | Taskwait | Taskloop | Simd | Teams | Distribute | TeamsDistribute | DistributeParallelDo | Target | TargetData | OMPFlush
 omp_clause
   = OMPPrivate(expr* vars)
   | OMPShared(expr* vars)
@@ -490,6 +513,7 @@ omp_clause
   | OMPIndependent()
   | OMPTargetRequested()
   | OMPCriticalName(identifier name)
+  | OMPProcBind(proc_bind_kind kind)
   -- When `condition` holds on entry to a parallel region assigned to the
   -- device, its iterations together assign every element of `array` before
   -- any of them reads it: what the host holds there need not reach the
@@ -503,5 +527,8 @@ map_type
     
 schedule_type
     = Static | Dynamic | Guided | Auto | Runtime
+
+proc_bind_kind
+    = ProcBindPrimary | ProcBindClose | ProcBindSpread
 
 }

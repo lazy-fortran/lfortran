@@ -1,12 +1,9 @@
 #include <libasr/asr.h>
 #include <libasr/containers.h>
-#include <libasr/exception.h>
 #include <libasr/asr_utils.h>
-#include <libasr/asr_verify.h>
 #include <libasr/pass/pass_utils.h>
 #include <libasr/pass/string_length_arguments.h>
 
-#include <iostream>
 #include <map>
 #include <set>
 #include <vector>
@@ -61,12 +58,21 @@ is moved to a temporary before the statement, to be evaluated only once.
 Shared result-length expressions materialize it at the first evaluated length
 use. Physical casts are normalized across all uses after the rewriting.
 
+A BIND(C) procedure passes an explicit-shape assumed-length character array
+dummy (`character(len=*) :: s(n)`) as a C descriptor instead
+(ASRUtils::is_bindc_string_dummy_with_descriptor), whose extents are the
+dummy's declared extents with the actuals of the call substituted. The code
+generators evaluate them in addition to the actuals, so a call with a side
+effect in an actual such an extent refers to is moved to a temporary before
+the statement too.
+
 The pass runs after the other lowering passes, so that every call is in place,
 and after the .mod files are written, so they keep the argument lists as
 declared: every translation unit applies it to the procedures it reads from
-them. When the passes are verified, the pass verifies its own result with
-ASRVerifyOptions::string_length_arguments set, which requires every such dummy
-to have its hidden length and every call to pass it.
+them. When the passes are verified, the pass manager verifies the result of
+this pass and of every later one with ASRVerifyOptions::string_length_arguments
+set, which requires every such dummy to have its hidden length and every call
+to pass it.
 
 The LLVM and C code generators pass character dummies as this pass lays them
 out, so it is required for them, like the other lowering passes.
@@ -92,12 +98,13 @@ ASR::String_t* string_of(ASR::ttype_t *t) {
 }
 
 // A copy of the type `t` of a dummy, with the same array physical type.
+// The copy is not interned: its length is set by the caller.
 ASR::ttype_t* duplicate_dummy_type(Allocator &al, ASR::ttype_t *t) {
     if (ASR::is_a<ASR::Array_t>(*t)) {
-        return ASRUtils::duplicate_type(al, t, nullptr,
+        return ASRUtils::duplicate_type_mutable(al, t, nullptr,
             down_cast<ASR::Array_t>(t)->m_physical_type, true);
     }
-    return ASRUtils::duplicate_type(al, t);
+    return ASRUtils::duplicate_type_mutable(al, t);
 }
 
 // Gives each character dummy of `fn` that is passed with a hidden length its
@@ -235,20 +242,28 @@ public:
         ASR::ASRPassBaseWalkVisitor<UpdateProcedureTypes>::visit_Variable(x);
         ASR::symbol_t *decl = transformed_procedure(x.m_type_declaration,
             transformed);
+        // A member of a host frame (see nested_vars) is a Reference to the
+        // procedure entity of the host, so it takes the same new type.
+        bool reference = ASRUtils::is_reference(x.m_type);
+        ASR::ttype_t *type = reference
+            ? down_cast<ASR::Reference_t>(x.m_type)->m_type : x.m_type;
         if (decl == nullptr || !is_a<ASR::FunctionType_t>(
-                *ASRUtils::type_get_past_pointer(x.m_type))) {
+                *ASRUtils::type_get_past_pointer(type))) {
             return;
         }
         ASR::Variable_t &xx = const_cast<ASR::Variable_t&>(x);
         ASR::ttype_t *signature = ASRUtils::import_procedure_type(al,
             down_cast<ASR::Function_t>(decl)->m_function_signature,
             xx.m_parent_symtab);
-        if (ASRUtils::is_pointer(xx.m_type)) {
-            xx.m_type = ASRUtils::TYPE(ASR::make_Pointer_t(al,
+        if (ASRUtils::is_pointer(type)) {
+            signature = ASRUtils::TYPE(ASR::make_Pointer_t(al,
                 xx.base.base.loc, signature));
-        } else {
-            xx.m_type = signature;
         }
+        if (reference) {
+            signature = ASRUtils::TYPE(ASR::make_Reference_t(al,
+                xx.base.base.loc, signature));
+        }
+        xx.m_type = signature;
         retyped.insert(&xx.base);
     }
 
@@ -425,6 +440,66 @@ public:
     void visit_ttype(const ASR::ttype_t &/*x*/) {}
 };
 
+// The procedure a call to `name` goes to, also through a procedure pointer,
+// a dummy procedure or a type-bound procedure, or null if unknown.
+ASR::Function_t* called_procedure(ASR::symbol_t *name) {
+    ASR::symbol_t *s = ASRUtils::symbol_get_past_external(name);
+    if (is_a<ASR::Variable_t>(*s)) {
+        s = down_cast<ASR::Variable_t>(s)->m_type_declaration;
+    } else if (is_a<ASR::StructMethodDeclaration_t>(*s)) {
+        s = down_cast<ASR::StructMethodDeclaration_t>(s)->m_proc;
+    }
+    if (s == nullptr) return nullptr;
+    s = ASRUtils::symbol_get_past_external(s);
+    return is_a<ASR::Function_t>(*s) ? down_cast<ASR::Function_t>(s) : nullptr;
+}
+
+// The arguments the extents of the `i`-th dummy of `fn` refer to, if it is
+// an array passed as a C descriptor whose extents are made at the call
+// (ASRUtils::is_bindc_string_dummy_with_descriptor).
+std::set<size_t> bindc_string_extent_arguments(const ASR::Function_t &fn,
+        size_t i) {
+    class CollectFunctionParams: public ASR::BaseWalkVisitor<CollectFunctionParams> {
+    public:
+        std::set<size_t> params;
+        void visit_FunctionParam(const ASR::FunctionParam_t &x) {
+            params.insert(x.m_param_number);
+        }
+    };
+    CollectFunctionParams c;
+    ASR::FunctionType_t *ft = ASRUtils::get_FunctionType(fn);
+    if (ft->m_abi != ASR::abiType::BindC || i >= ft->n_arg_types ||
+            i >= fn.n_args || !is_a<ASR::Var_t>(*fn.m_args[i])) {
+        return c.params;
+    }
+    ASR::symbol_t *s = down_cast<ASR::Var_t>(fn.m_args[i])->m_v;
+    if (!is_a<ASR::Variable_t>(*s) ||
+            !ASRUtils::is_array(ft->m_arg_types[i]) ||
+            !ASRUtils::is_bindc_string_dummy_with_descriptor(*ft,
+                *down_cast<ASR::Variable_t>(s))) {
+        return c.params;
+    }
+    ASR::dimension_t *dims = nullptr;
+    size_t n_dims = ASRUtils::extract_dimensions_from_ttype(
+        ft->m_arg_types[i], dims);
+    for (size_t d = 0; d < n_dims; d++) {
+        if (dims[d].m_length) c.visit_expr(*dims[d].m_length);
+    }
+    return c.params;
+}
+
+// Whether a procedure of `procedures` has a dummy that
+// bindc_string_extent_arguments() gives arguments for.
+bool has_bindc_string_extent_arguments(
+        const std::vector<ASR::Function_t*> &procedures) {
+    for (ASR::Function_t *fn : procedures) {
+        for (size_t i = 0; i < fn->n_args; i++) {
+            if (!bindc_string_extent_arguments(*fn, i).empty()) return true;
+        }
+    }
+    return false;
+}
+
 // Appends the lengths of the character actuals to every call of a procedure
 // that got hidden length dummies.
 class AddHiddenLengthActuals: public ASR::ASRPassBaseWalkVisitor<AddHiddenLengthActuals> {
@@ -497,13 +572,9 @@ public:
 
     // The procedure a call goes to, if the pass transformed it.
     ASR::Function_t* callee(ASR::symbol_t *name) {
-        ASR::symbol_t *s = ASRUtils::symbol_get_past_external(name);
-        if (is_a<ASR::Variable_t>(*s)) {
-            s = down_cast<ASR::Variable_t>(s)->m_type_declaration;
-        } else if (is_a<ASR::StructMethodDeclaration_t>(*s)) {
-            s = down_cast<ASR::StructMethodDeclaration_t>(s)->m_proc;
-        }
-        s = transformed_procedure(s, transformed);
+        ASR::Function_t *fn = called_procedure(name);
+        ASR::symbol_t *s = transformed_procedure(
+            fn ? &fn->base : nullptr, transformed);
         return s ? down_cast<ASR::Function_t>(s) : nullptr;
     }
 
@@ -593,13 +664,30 @@ public:
         x.n_args = args.size();
     }
 
+    // The extents of a character array dummy passed as a C descriptor are
+    // evaluated in addition to the actuals they refer to.
+    template <typename T>
+    void hoist_bindc_string_extent_actuals(T &x) {
+        ASR::Function_t *fn = called_procedure(x.m_name);
+        if (fn == nullptr) return;
+        for (size_t i = 0; i < x.n_args; i++) {
+            for (size_t j : bindc_string_extent_arguments(*fn, i)) {
+                if (j < x.n_args && x.m_args[j].m_value) {
+                    hoist_impure_calls(x.m_args[j].m_value);
+                }
+            }
+        }
+    }
+
     void visit_SubroutineCall(const ASR::SubroutineCall_t &x) {
         ASR::ASRPassBaseWalkVisitor<AddHiddenLengthActuals>::visit_SubroutineCall(x);
+        hoist_bindc_string_extent_actuals(const_cast<ASR::SubroutineCall_t&>(x));
         add_actuals(const_cast<ASR::SubroutineCall_t&>(x));
     }
 
     void visit_FunctionCall(const ASR::FunctionCall_t &x) {
         ASR::ASRPassBaseWalkVisitor<AddHiddenLengthActuals>::visit_FunctionCall(x);
+        hoist_bindc_string_extent_actuals(const_cast<ASR::FunctionCall_t&>(x));
         add_actuals(const_cast<ASR::FunctionCall_t&>(x));
     }
 };
@@ -607,7 +695,7 @@ public:
 } // namespace
 
 void pass_string_length_arguments(Allocator &al, ASR::TranslationUnit_t &unit,
-        const LCompilers::PassOptions &pass_options) {
+        const LCompilers::PassOptions &/*pass_options*/) {
     // In interactive mode each cell is a TranslationUnit chained to copies of
     // the earlier cells (see FortranEvaluator::snapshot_cell_scope), which no
     // pass has seen. Their procedures were compiled with hidden lengths, so
@@ -638,12 +726,17 @@ void pass_string_length_arguments(Allocator &al, ASR::TranslationUnit_t &unit,
     for (ASR::Function_t *fn : procedures) {
         add_hidden_length_dummies(al, fn, transformed);
     }
-    if (transformed.empty()) return;
+    if (transformed.empty() &&
+            !has_bindc_string_extent_arguments(procedures)) {
+        return;
+    }
 
-    UpdateProcedureTypes u(al, transformed);
-    for (SymbolTable *s : scopes) {
-        for (auto &item : s->get_scope()) {
-            u.visit_symbol(*item.second);
+    if (!transformed.empty()) {
+        UpdateProcedureTypes u(al, transformed);
+        for (SymbolTable *s : scopes) {
+            for (auto &item : s->get_scope()) {
+                u.visit_symbol(*item.second);
+            }
         }
     }
     AddHiddenLengthActuals a(al, transformed);
@@ -651,10 +744,6 @@ void pass_string_length_arguments(Allocator &al, ASR::TranslationUnit_t &unit,
     PassUtils::normalize_string_physical_casts(al, unit);
     PassUtils::UpdateDependenciesVisitor d(al);
     d.visit_TranslationUnit(unit);
-    ASRVerifyOptions verify_options;
-    verify_options.string_length_arguments = true;
-    PassUtils::verify_pass_invariant(unit, pass_options, verify_options,
-        "string_length_arguments");
 }
 
 } // namespace LCompilers

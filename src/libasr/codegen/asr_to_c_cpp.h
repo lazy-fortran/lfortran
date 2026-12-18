@@ -137,6 +137,79 @@ public:
     std::map<std::string, std::string> emit_headers;
     std::string array_types_decls;
     std::string forward_decl_functions;
+    // A scalar allocatable's C owner pointer is distinct from its value.
+    bool c_scalar_allocatable_as_storage = false;
+
+    bool c_scalar_allocatable(ASR::ttype_t* type) const {
+        if (!is_c || !ASRUtils::is_allocatable(type) ||
+                ASRUtils::is_array(type)) {
+            return false;
+        }
+        type = ASRUtils::type_get_past_allocatable(type);
+        return ASR::is_a<ASR::Integer_t>(*type) ||
+            ASR::is_a<ASR::UnsignedInteger_t>(*type) ||
+            ASR::is_a<ASR::Real_t>(*type) ||
+            ASR::is_a<ASR::Complex_t>(*type) ||
+            ASR::is_a<ASR::Logical_t>(*type) ||
+            ASR::is_a<ASR::StructType_t>(*type);
+    }
+
+    bool c_scalar_allocatable_value(ASR::ttype_t* type) const {
+        return c_scalar_allocatable(type) &&
+            !ASR::is_a<ASR::StructType_t>(
+                *ASRUtils::type_get_past_allocatable(type));
+    }
+
+    std::string c_scalar_allocatable_storage(ASR::expr_t* expr) {
+        LCOMPILERS_ASSERT(c_scalar_allocatable(ASRUtils::expr_type(expr)));
+        bool saved = c_scalar_allocatable_as_storage;
+        c_scalar_allocatable_as_storage = true;
+        self().visit_expr(*expr);
+        c_scalar_allocatable_as_storage = saved;
+        return std::move(src);
+    }
+
+    enum class CArrayMemberStorage {
+        Descriptor,
+        InlinePointerDescriptor,
+        InlineData
+    };
+
+    CArrayMemberStorage c_array_member_storage(
+            const ASR::StructInstanceMember_t &member) const {
+        // A Reference member borrows a descriptor rather than owning one inline.
+        if (!is_c || ASRUtils::get_reference_member(member) ||
+                !ASRUtils::is_array(member.m_type)) {
+            return CArrayMemberStorage::Descriptor;
+        }
+        if (ASRUtils::is_pointer(member.m_type)) {
+            return CArrayMemberStorage::InlinePointerDescriptor;
+        }
+        if (!ASRUtils::is_allocatable(member.m_type) &&
+                ASRUtils::is_fixed_size_array(member.m_type)) {
+            return CArrayMemberStorage::InlineData;
+        }
+        return CArrayMemberStorage::Descriptor;
+    }
+
+    CArrayMemberStorage c_array_member_storage(ASR::expr_t* expr) const {
+        return ASR::is_a<ASR::StructInstanceMember_t>(*expr)
+            ? c_array_member_storage(
+                *ASR::down_cast<ASR::StructInstanceMember_t>(expr))
+            : CArrayMemberStorage::Descriptor;
+    }
+
+    bool c_inline_pointer_array_member(
+            const ASR::StructInstanceMember_t &member) const {
+        return c_array_member_storage(member) ==
+            CArrayMemberStorage::InlinePointerDescriptor;
+    }
+
+    bool c_inline_pointer_array_member(ASR::expr_t* expr) const {
+        return c_array_member_storage(expr) ==
+            CArrayMemberStorage::InlinePointerDescriptor;
+    }
+
 
     // Output configuration:
     // Use std::string or char*
@@ -152,7 +225,6 @@ public:
 
     std::string template_for_Kokkos;
     size_t template_number;
-    std::string from_std_vector_helper;
 
     std::unique_ptr<CCPPDSUtils> c_ds_api;
     std::unique_ptr<CUtils::CUtilFunctions> c_utils_functions;
@@ -493,13 +565,34 @@ public:
         return r + "}";
     }
 
+    std::string array_broadcast_initializer(ASR::ArrayBroadcast_t *b, int64_t n) {
+        ASR::expr_t *elem = ASRUtils::expr_value(b->m_array);
+        if (elem == nullptr) elem = b->m_array;
+        if (n <= 0) return "{0}";
+        self().visit_expr(*elem);
+        std::string elem_src = src;
+        if (elem_src == "0" || elem_src == "0.0" || elem_src == "false") {
+            return "{0}";
+        }
+        std::string r = "{";
+        for (int64_t i = 0; i < n; i++) {
+            if (i > 0) r += ", ";
+            r += elem_src;
+        }
+        return r + "}";
+    }
+
     // The initializer of the field of `v` in the initial value of the
     // storage of its common block: the constant `v` is initialized with, as
     // any constant of the program is written, or the elements of an array
     // constant.
     std::string common_initial_value(const ASR::Variable_t &v) {
-        ASR::expr_t *value = ASRUtils::expr_value(
-            v.m_value ? v.m_value : v.m_symbolic_value);
+        ASR::expr_t *raw_value = v.m_value ? v.m_value : v.m_symbolic_value;
+        ASR::expr_t *value = ASRUtils::expr_value(raw_value);
+        if (value == nullptr && raw_value != nullptr
+                && ASR::is_a<ASR::ArrayBroadcast_t>(*raw_value)) {
+            value = raw_value;
+        }
         if (value != nullptr && ASRUtils::is_array(v.m_type)
                 && ASR::is_a<ASR::ArrayConstant_t>(*value)) {
             ASR::ArrayConstant_t *a = ASR::down_cast<ASR::ArrayConstant_t>(value);
@@ -508,6 +601,16 @@ public:
                     (ASRUtils::extract_n_dims_from_ttype(v.m_type) == 1 ||
                      a->m_storage_format == ASR::arraystorageType::ColMajor)) {
                 return array_constant_initializer(a);
+            }
+        } else if (value != nullptr && ASRUtils::is_array(v.m_type)
+                && ASR::is_a<ASR::ArrayBroadcast_t>(*value)) {
+            ASR::ArrayBroadcast_t *b = ASR::down_cast<ASR::ArrayBroadcast_t>(value);
+            int64_t n = ASRUtils::get_fixed_size_of_array(v.m_type);
+            ASR::expr_t *elem = ASRUtils::expr_value(b->m_array);
+            if (elem == nullptr) elem = b->m_array;
+            if (ASRUtils::get_fixed_size_of_array(b->m_type) == n
+                    && ASRUtils::is_value_constant(elem)) {
+                return array_broadcast_initializer(b, n);
             }
         } else if (value != nullptr && !ASRUtils::is_array(v.m_type)
                 && ASRUtils::is_value_constant(value)) {
@@ -777,6 +880,331 @@ R"(#include <stdio.h>
         return ret;
     }
 
+    /*
+        The C and C++ backends emit every character value as a byte string
+        (`char *` in C, `std::string` in C++), so a character item of kind 4
+        would be described to the runtime as four-byte code units it does not
+        have.
+    */
+    void check_character_item_kind(ASR::ttype_t* type, const Location &loc) {
+        int64_t char_kind = ASRUtils::extract_kind_from_ttype_t(type);
+        if (char_kind != 1) {
+            std::string backend_name = is_c ? "C" : "C++";
+            throw CodeGenError("character(kind=" + std::to_string(char_kind) +
+                ") is not supported by the " + backend_name
+                + " backend, only kind 1 is", loc);
+        }
+    }
+
+    /*
+        Emits declarations, into the enclosing block, that format `x` with the
+        runtime's `_lcompilers_string_format_fortran`. The formatted text is
+        stored in `result_data` (char *) and its length in `result_len`.
+
+        The runtime takes each item by address and describes it by its type
+        code (`ASRUtils::get_format_type_code`, shared with the LLVM backend),
+        so every item is first stored in a local. A character item is passed
+        as a string descriptor holding its data and length.
+    */
+    std::string emit_string_format(const ASR::StringFormat_t &x,
+            const std::string &indent, const std::string &result_data,
+            const std::string &result_len, const std::string &decimal_mode,
+            const std::string &sign_mode, const std::string &round_mode) {
+        std::string backend_name = is_c ? "C" : "C++";
+        if (x.m_kind != ASR::string_format_kindType::FormatFortran
+                && x.m_kind != ASR::string_format_kindType::FormatFortranLeadingBlank) {
+            throw CodeGenError("only Fortran formatting is supported by the "
+                + backend_name + " backend", x.base.base.loc);
+        }
+        if (x.n_dtio_bindings > 0) {
+            throw CodeGenError("user-defined derived-type output is not supported "
+                "by the " + backend_name + " backend yet", x.base.base.loc);
+        }
+        std::string leading_blank =
+            x.m_kind == ASR::string_format_kindType::FormatFortranLeadingBlank ? "1" : "0";
+        std::string out;
+        std::string fmt_data = "NULL", fmt_len = "0";
+        if (x.m_fmt) {
+            if (ASRUtils::is_array(ASRUtils::expr_type(x.m_fmt))) {
+                throw CodeGenError("a character array format in write is not "
+                    "supported by the " + backend_name + " backend yet",
+                    x.m_fmt->base.loc);
+            }
+            self().visit_expr(*x.m_fmt);
+            if (is_c) {
+                out += indent + "const char *" + result_data + "_fmt = " + src + ";\n";
+                fmt_data = result_data + "_fmt";
+                fmt_len = "strlen(" + fmt_data + ")";
+            } else {
+                out += indent + "std::string " + result_data + "_fmt = " + src + ";\n";
+                fmt_data = result_data + "_fmt.c_str()";
+                fmt_len = "(int64_t) " + result_data + "_fmt.size()";
+            }
+        }
+        std::string serialization, item_ptrs;
+        for (size_t i = 0; i < x.n_args; i++) {
+            ASR::expr_t* item = x.m_args[i];
+            ASR::ttype_t* type = ASRUtils::type_get_past_allocatable_pointer(
+                ASRUtils::expr_type(item));
+            if (ASRUtils::is_array(type)) {
+                throw CodeGenError("array items in write are not supported by "
+                    "the " + backend_name + " backend yet", item->base.loc);
+            }
+            std::string code = ASRUtils::get_format_type_code(type);
+            bool is_string = ASR::is_a<ASR::String_t>(*type);
+            if (is_string) {
+                check_character_item_kind(type, item->base.loc);
+            }
+            if (code.empty() || ASR::is_a<ASR::CPtr_t>(*type) || (is_string &&
+                    ASR::down_cast<ASR::String_t>(type)->m_physical_type
+                        != ASR::DescriptorString)) {
+                throw CodeGenError("items of type " +
+                    ASRUtils::type_to_str_fortran_expr(type, item) +
+                    " in write are not supported by the " + backend_name + " backend yet",
+                    item->base.loc);
+            }
+            if (i > 0) {
+                serialization += ",";
+            }
+            serialization += code;
+            std::string item_name = result_data + "_item" + std::to_string(i);
+            self().visit_expr(*item);
+            if (is_string) {
+                if (is_c) {
+                    out += indent + "const char *" + item_name + "_data = " + src + ";\n";
+                    out += indent + "struct { const char *data; int64_t len; } " + item_name
+                        + " = { " + item_name + "_data, (int64_t) strlen(" + item_name
+                        + "_data) };\n";
+                } else {
+                    out += indent + "std::string " + item_name + "_data = " + src + ";\n";
+                    out += indent + "struct { const char *data; int64_t len; } " + item_name
+                        + " = { " + item_name + "_data.data(), (int64_t) " + item_name
+                        + "_data.size() };\n";
+                }
+            } else {
+                std::string item_type;
+                if (ASR::is_a<ASR::Logical_t>(*type)) {
+                    // The runtime reads a logical as an integer of the
+                    // serialized width, while C/C++ store it as `bool`.
+                    item_type = "int" + std::to_string(
+                        ASRUtils::extract_kind_from_ttype_t(type) * 8) + "_t";
+                } else {
+                    item_type = CUtils::get_c_type_from_ttype_t(type, is_c);
+                }
+                out += indent + item_type + " " + item_name + " = " + src + ";\n";
+            }
+            item_ptrs += ", (void *) &" + item_name;
+        }
+        if (x.n_args == 0) {
+            item_ptrs = ", (void *) NULL";
+        }
+        out += indent + "int64_t " + result_len + ";\n";
+        out += indent + "char *" + result_data + " = _lcompilers_string_format_fortran("
+            "_lfortran_get_default_allocator(), " + fmt_data + ", " + fmt_len + ", \""
+            + serialization + "\", &" + result_len + ", 0, 0, " + decimal_mode + ", "
+            + sign_mode + ", " + round_mode + ", " + leading_blank + ", 0, 0, NULL"
+            + item_ptrs + ");\n";
+        return out;
+    }
+
+    std::string emit_formatted_print(const ASR::StringFormat_t &str_fmt,
+            const std::string &indent) {
+        std::string inner_indent = indent + std::string(indentation_spaces, ' ');
+        std::string out = indent + "{\n";
+        out += emit_string_format(str_fmt, inner_indent,
+            "__lfortran_record", "__lfortran_record_len",
+            "_lfortran_get_decimal_mode(6)",
+            "_lfortran_get_sign_mode(6)",
+            "_lfortran_get_round_mode(6)");
+        out += inner_indent + "_lfortran_printf(\"%s%s\", "
+            "(const fchar *) __lfortran_record, "
+            "(uint32_t) __lfortran_record_len, 1, "
+            "(const fchar *) \"\\n\", 1);\n";
+        out += inner_indent + "ALLOCATOR_DEALLOC(_lfortran_get_default_allocator(), "
+            "__lfortran_record);\n";
+        out += indent + "}\n";
+        return out;
+    }
+
+    /*
+        Lowers INQUIRE to a call of the runtime's `_lfortran_inquire`, as the
+        LLVM backend does, passing NULL (and a length of 0) for every absent
+        specifier.
+
+        The runtime stores a logical through a `bool *`, so a logical
+        specifier is passed as a `bool` local, copied to the variable after
+        the call. EXIST= is always passed, since an inquiry by file stores
+        it even when it is absent. An integer specifier of another kind than
+        the runtime's `int32_t` or `int64_t` is passed the same way, through
+        a local of the runtime's type.
+
+        A character specifier is passed as its data and its declared length,
+        and the runtime blank-pads the value to that length; neither backend
+        tracks the length of a variable of assumed or deferred length. Each
+        backend's `check_character_target` rejects the targets it cannot
+        pass. In C++ the variable, a `std::string`, is first resized to that
+        length. In C the variable is a `char *` that a local owns, which is
+        allocated here if it is still NULL, as for an internal file.
+    */
+    void visit_FileInquire(const ASR::FileInquire_t &x) {
+        const Location &loc = x.base.base.loc;
+        std::string backend_name = is_c ? "C" : "C++";
+        if (x.m_iolength) {
+            throw CodeGenError("inquire with iolength= is not supported by the "
+                + backend_name + " backend yet", loc);
+        }
+        if (x.m_err || x.m_flen || x.m_blocksize || x.m_convert
+                || x.m_carriagecontrol) {
+            throw CodeGenError("err=, flen=, blocksize=, convert= and "
+                "carriagecontrol= in inquire are not supported by the "
+                + backend_name + " backend yet", loc);
+        }
+        std::string indent(indentation_level*indentation_spaces, ' ');
+        std::string inner_indent = indent + std::string(indentation_spaces, ' ');
+        std::string out = indent + "{\n";
+        std::string copy_back;
+
+        std::string file_data = "NULL", file_len = "0";
+        if (x.m_file) {
+            check_character_item_kind(ASRUtils::expr_type(x.m_file), x.m_file->base.loc);
+            self().visit_expr(*x.m_file);
+            if (is_c) {
+                out += inner_indent + "const char *__lfortran_file = " + src + ";\n";
+                file_data = "__lfortran_file";
+                file_len = "(int64_t) strlen(__lfortran_file)";
+            } else {
+                out += inner_indent + "std::string __lfortran_file = " + src + ";\n";
+                file_data = "__lfortran_file.c_str()";
+                file_len = "(int64_t) __lfortran_file.size()";
+            }
+        }
+        std::string unit = "-1";
+        if (x.m_unit) {
+            self().visit_expr(*x.m_unit);
+            unit = src;
+            if (ASRUtils::extract_kind_from_ttype_t(ASRUtils::expr_type(x.m_unit)) != 4) {
+                unit = "(int32_t) (" + src + ")";
+            }
+        }
+
+        auto logical_arg = [&](ASR::expr_t* expr, const std::string &name,
+                bool required) -> std::string {
+            if (!expr && !required) {
+                return "NULL";
+            }
+            std::string tmp = "__lfortran_" + name;
+            out += inner_indent + "bool " + tmp + " = false;\n";
+            if (expr) {
+                self().visit_expr(*expr);
+                copy_back += inner_indent + src + " = " + tmp + ";\n";
+            }
+            return "&" + tmp;
+        };
+        auto integer_arg = [&](ASR::expr_t* expr, const std::string &name,
+                int runtime_kind) -> std::string {
+            if (!expr) {
+                return "NULL";
+            }
+            ASR::ttype_t* type = ASRUtils::expr_type(expr);
+            self().visit_expr(*expr);
+            if (ASRUtils::extract_kind_from_ttype_t(type) == runtime_kind) {
+                return "&(" + src + ")";
+            }
+            std::string tmp = "__lfortran_" + name;
+            out += inner_indent + "int" + std::to_string(runtime_kind * 8) + "_t "
+                + tmp + " = 0;\n";
+            copy_back += inner_indent + src + " = ("
+                + CUtils::get_c_type_from_ttype_t(type, is_c) + ") " + tmp + ";\n";
+            return "&" + tmp;
+        };
+        auto character_arg = [&](ASR::expr_t* expr, const std::string &name) -> std::string {
+            if (!expr) {
+                return "NULL, 0";
+            }
+            ASR::ttype_t* type = ASRUtils::expr_type(expr);
+            check_character_item_kind(type, expr->base.loc);
+            self().check_character_target(expr,
+                "the " + name + "= specifier of inquire");
+            ASR::String_t* str_type = ASRUtils::get_string_type(expr);
+            bool explicit_len = str_type->m_len_kind
+                    == ASR::string_length_kindType::ExpressionLength
+                && str_type->m_len != nullptr;
+            if (!explicit_len) {
+                throw CodeGenError("a character variable of assumed or deferred "
+                    "length is not supported as " + name + "= in inquire by the "
+                    + backend_name + " backend yet", expr->base.loc);
+            }
+            std::string len;
+            int64_t const_len;
+            if (ASRUtils::extract_value(str_type->m_len, const_len)) {
+                len = std::to_string(const_len);
+            } else {
+                self().visit_expr(*str_type->m_len);
+                len = src;
+            }
+            std::string tmp = "__lfortran_" + name;
+            self().visit_expr(*expr);
+            if (is_c) {
+                out += inner_indent + "int64_t " + tmp + "_len = " + len + ";\n";
+                out += inner_indent + "if (" + src + " == NULL) {\n";
+                out += inner_indent + std::string(indentation_spaces, ' ') + src
+                    + " = (char *) calloc(" + tmp + "_len + 1, 1);\n";
+                out += inner_indent + "}\n";
+                return src + ", " + tmp + "_len";
+            }
+            out += inner_indent + "std::string &" + tmp + " = " + src + ";\n";
+            out += inner_indent + tmp + ".resize(" + len + ");\n";
+            return "&" + tmp + "[0], (int64_t) " + tmp + ".size()";
+        };
+
+        std::string exist = logical_arg(x.m_exist, "exist", true);
+        std::string opened = logical_arg(x.m_opened, "opened", false);
+        std::string size = integer_arg(x.m_size, "size", 8);
+        std::string pos = integer_arg(x.m_pos, "pos", 8);
+        std::string write = character_arg(x.m_write, "write");
+        std::string read = character_arg(x.m_read, "read");
+        std::string readwrite = character_arg(x.m_readwrite, "readwrite");
+        std::string access = character_arg(x.m_access, "access");
+        std::string name = character_arg(x.m_name, "name");
+        std::string blank = character_arg(x.m_blank, "blank");
+        std::string recl = integer_arg(x.m_recl, "recl", 4);
+        std::string number = integer_arg(x.m_number, "number", 4);
+        std::string named = logical_arg(x.m_named, "named", false);
+        std::string sequential = character_arg(x.m_sequential, "sequential");
+        std::string direct = character_arg(x.m_direct, "direct");
+        std::string form = character_arg(x.m_form, "form");
+        std::string formatted = character_arg(x.m_formatted, "formatted");
+        std::string unformatted = character_arg(x.m_unformatted, "unformatted");
+        std::string iostat = integer_arg(x.m_iostat, "iostat", 4);
+        std::string nextrec = integer_arg(x.m_nextrec, "nextrec", 4);
+        std::string decimal = character_arg(x.m_decimal, "decimal");
+        std::string sign = character_arg(x.m_sign, "sign");
+        std::string encoding = character_arg(x.m_encoding, "encoding");
+        std::string stream = character_arg(x.m_stream, "stream");
+        std::string iomsg = character_arg(x.m_iomsg, "iomsg");
+        std::string round = character_arg(x.m_round, "round");
+        std::string pad = character_arg(x.m_pad, "pad");
+        std::string pending = logical_arg(x.m_pending, "pending", false);
+        std::string asynchronous = character_arg(x.m_asynchronous, "asynchronous");
+        std::string action = character_arg(x.m_action, "action");
+        std::string position = character_arg(x.m_position, "position");
+        std::string delim = character_arg(x.m_delim, "delim");
+
+        out += inner_indent + "_lfortran_inquire((const fchar *) " + file_data
+            + ", " + file_len + ", " + exist + ", " + unit + ", " + opened + ", "
+            + size + ", " + pos + ", " + write + ", " + read + ", " + readwrite
+            + ", " + access + ", " + name + ", " + blank + ", " + recl + ", "
+            + number + ", " + named + ", " + sequential + ", " + direct + ", "
+            + form + ", " + formatted + ", " + unformatted + ", " + iostat + ", "
+            + nextrec + ", " + decimal + ", " + sign + ", " + encoding + ", "
+            + stream + ", " + iomsg + ", " + round + ", " + pad + ", " + pending
+            + ", " + asynchronous + ", " + action + ", " + position + ", "
+            + delim + ");\n";
+        out += copy_back;
+        out += indent + "}\n";
+        src = check_tmp_buffer() + out;
+    }
+
     void visit_Module(const ASR::Module_t &x) {
         if (x.m_intrinsic) {
             intrinsic_module = true;
@@ -832,6 +1260,7 @@ R"(#include <stdio.h>
         intrinsic_module = false;
     }
 
+    void define_types_in_scope(SymbolTable* /*scope*/) {}
     void visit_Program(const ASR::Program_t &x) {
         // Generate code for nested subroutines and functions first:
         SymbolTable* current_scope_copy = current_scope;
@@ -1224,6 +1653,12 @@ R"(#include <stdio.h>
         if (ASRUtils::is_bare_implicit_interface(x)) {
             return;
         }
+        if (ASRUtils::is_abstract_interface(x)) {
+            // Callers append src. An empty buffer emits nothing and does not
+            // repeat the previous procedure.
+            src = "";
+            return;
+        }
         std::string sub = "";
         self().declare_frame_types(*x.m_symtab);
         for (auto &item : x.m_symtab->get_scope()) {
@@ -1307,6 +1742,7 @@ R"(#include <stdio.h>
         if( generate_body ) {
             sub += "\n";
 
+            self().define_types_in_scope(x.m_symtab);
             indentation_level += 1;
             std::string indent(indentation_level*indentation_spaces, ' ');
             std::string decl;
@@ -1556,7 +1992,7 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
 
     void visit_ArrayPhysicalCast(const ASR::ArrayPhysicalCast_t& x) {
         src = "";
-        this->visit_expr(*x.m_arg);
+        self().visit_expr(*x.m_arg);
         if (x.m_old == ASR::array_physical_typeType::FixedSizeArray &&
                 x.m_new == ASR::array_physical_typeType::SIMDArray) {
             std::string arr_element_type = CUtils::get_c_type_from_ttype_t(ASRUtils::expr_type(x.m_arg));
@@ -1587,6 +2023,27 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         for (size_t i=0; i<n_args; i++) {
             ASR::expr_t* call_arg = m_args[i].m_value;
             check_common_array_argument(call_arg, i < f->n_args ? f->m_args[i] : nullptr);
+            if (is_c && ASR::is_a<ASR::Var_t>(*f->m_args[i])) {
+                ASR::symbol_t* formal = ASRUtils::symbol_get_past_external(
+                    ASR::down_cast<ASR::Var_t>(f->m_args[i])->m_v);
+                if (ASR::is_a<ASR::Variable_t>(*formal)) {
+                    ASR::Variable_t* param =
+                        ASR::down_cast<ASR::Variable_t>(formal);
+                    if (c_scalar_allocatable(param->m_type)) {
+                        LCOMPILERS_ASSERT(c_scalar_allocatable(
+                            ASRUtils::expr_type(call_arg)));
+                        std::string storage =
+                            c_scalar_allocatable_storage(call_arg);
+                        if (param->m_intent == ASRUtils::intent_in) {
+                            args += storage;
+                        } else {
+                            args += "&(" + storage + ")";
+                        }
+                        if (i < n_args-1) args += ", ";
+                        continue;
+                    }
+                }
+            }
             self().visit_expr(*call_arg);
             src = self().convert_procedure_actual(call_arg, f->m_args[i], src);
             ASR::ttype_t* type = ASRUtils::expr_type(call_arg);
@@ -1731,8 +2188,20 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
     void visit_StringSection(const ASR::StringSection_t& x) {
         CHECK_FAST_C_CPP(compiler_options, x)
         self().visit_expr(*x.m_arg);
-        std::string arg, left, right, step, left_present, rig_present;
-        arg = src;
+        std::string arg = src;
+        bool is_step_one = !x.m_step ||
+            (ASR::is_a<ASR::IntegerConstant_t>(*x.m_step) &&
+             ASR::down_cast<ASR::IntegerConstant_t>(x.m_step)->m_n == 1);
+        if (x.m_start && x.m_end && is_step_one) {
+            self().visit_expr(*x.m_start);
+            std::string left = src;
+            self().visit_expr(*x.m_end);
+            std::string right = src;
+            src = "_lfortran_str_slice_fortran_alloc(_lfortran_get_default_allocator(), "
+                + arg + ", " + left + ", " + right + ")";
+            return;
+        }
+        std::string left, right, step, left_present, rig_present;
         if (x.m_start) {
             self().visit_expr(*x.m_start);
             left = src;
@@ -1755,8 +2224,9 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         } else {
             step = "1";
         }
-        src = "_lfortran_str_slice_alloc(_lfortran_get_default_allocator(), " + arg + ", " + left + ", " + right + ", " + \
-                    step + ", " + left_present + ", " + rig_present + ")";
+        src = "_lfortran_str_slice_c_alloc(_lfortran_get_default_allocator(), "
+            + arg + ", " + left + ", " + right + ", "
+            + step + ", " + left_present + ", " + rig_present + ")";
     }
 
     void visit_StringChr(const ASR::StringChr_t& x) {
@@ -1773,6 +2243,31 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         } else {
             src = "_lfortran_str_ord_c(" + src + ")";
         }
+    }
+
+    // The code of the first character of `arg`, read as unsigned so that
+    // characters above 127 stay non-negative, as an integer of `type`.
+    // A single character `s(i:i)` is read in place from `s`.
+    void lower_ichar(ASR::expr_t *arg, ASR::ttype_t *type) {
+        std::string c;
+        if (ASR::is_a<ASR::StringItem_t>(*arg)) {
+            ASR::StringItem_t *item = ASR::down_cast<ASR::StringItem_t>(arg);
+            self().visit_expr(*item->m_idx);
+            std::string idx = src;
+            self().visit_expr(*item->m_arg);
+            c = "(" + src + ")[(" + idx + ") - 1]";
+        } else {
+            self().visit_expr(*arg);
+            c = "(" + src + ")[0]";
+        }
+        int kind = ASRUtils::extract_kind_from_ttype_t(type);
+        src = "(int" + std::to_string(kind * 8) + "_t)(unsigned char)" + c;
+        last_expr_precedence = 2;
+    }
+
+    void visit_Ichar(const ASR::Ichar_t &x) {
+        CHECK_FAST_C_CPP(compiler_options, x)
+        lower_ichar(x.m_arg, x.m_type);
     }
 
     void visit_StringRepeat(const ASR::StringRepeat_t &x) {
@@ -1796,6 +2291,44 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         bool is_value_dict = ASR::is_a<ASR::Dict_t>(*m_value_type);
         bool alloc_return_var = false;
         std::string indent(indentation_level*indentation_spaces, ' ');
+        if (ASR::is_a<ASR::StringSection_t>(*x.m_target) && is_c) {
+            ASR::StringSection_t* ss = ASR::down_cast<ASR::StringSection_t>(x.m_target);
+            self().visit_expr(*ss->m_arg);
+            std::string arg = src;
+            std::string left = "1";
+            if (ss->m_start) {
+                self().visit_expr(*ss->m_start);
+                left = src;
+            }
+            std::string right = "(" + arg + " != NULL ? (int64_t)strlen(" + arg + ") : 0)";
+            if (ss->m_end) {
+                self().visit_expr(*ss->m_end);
+                right = src;
+            }
+            std::string lhs_len_expr = "0";
+            ASR::ttype_t* arg_type = ASRUtils::type_get_past_allocatable_pointer(
+                ASRUtils::expr_type(ss->m_arg));
+            if (ASR::is_a<ASR::String_t>(*arg_type)) {
+                ASR::String_t* arg_str = ASR::down_cast<ASR::String_t>(arg_type);
+                if (arg_str->m_len_kind == ASR::string_length_kindType::ExpressionLength &&
+                        arg_str->m_len != nullptr) {
+                    int64_t const_len = 0;
+                    if (ASRUtils::extract_value(arg_str->m_len, const_len)) {
+                        lhs_len_expr = std::to_string(const_len);
+                    } else {
+                        self().visit_expr(*arg_str->m_len);
+                        lhs_len_expr = src;
+                    }
+                }
+            }
+            self().visit_expr(*x.m_value);
+            std::string value = src;
+            src = check_tmp_buffer() + indent
+                + "_lfortran_str_slice_assign_c_alloc(_lfortran_get_default_allocator(), &"
+                + arg + ", (int64_t)(" + lhs_len_expr + "), (int64_t)(" + left
+                + "), (int64_t)(" + right + "), " + value + ");\n";
+            return;
+        }
         if (ASR::is_a<ASR::ComplexRe_t>(*x.m_target) ||
                 ASR::is_a<ASR::ComplexIm_t>(*x.m_target)) {
             bool is_re = ASR::is_a<ASR::ComplexRe_t>(*x.m_target);
@@ -1907,7 +2440,6 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         } else {
             LCOMPILERS_ASSERT(false)
         }
-        from_std_vector_helper.clear();
         if( ASR::is_a<ASR::UnionConstructor_t>(*x.m_value) ) {
             src = "";
             return ;
@@ -1929,12 +2461,27 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                  target = "&" + target;
              }
         }
-        if( !from_std_vector_helper.empty() ) {
-            src = from_std_vector_helper;
-        } else {
-            src.clear();
-        }
         src = check_tmp_buffer();
+        if (is_c && !ASRUtils::is_array(m_target_type) &&
+                (ASRUtils::is_pointer(m_target_type) ||
+                 ASRUtils::is_allocatable(m_target_type))) {
+            ASR::ttype_t* element = ASRUtils::type_get_past_allocatable_pointer(
+                m_target_type);
+            if (!ASR::is_a<ASR::StructType_t>(*element) &&
+                    !ASR::is_a<ASR::String_t>(*element)) {
+                if (ASRUtils::is_pointer(m_value_type) ||
+                        (ASRUtils::is_allocatable(m_value_type) &&
+                         !c_scalar_allocatable_value(m_value_type))) {
+                    value = "(*(" + value + "))";
+                }
+                if (ASRUtils::is_pointer(m_target_type) ||
+                        !c_scalar_allocatable_value(m_target_type)) {
+                    target = "(*(" + target + "))";
+                }
+                src += indent + target + " = " + value + ";\n";
+                return;
+            }
+        }
         if( is_target_list && is_value_list ) {
             ASR::List_t* list_target = ASR::down_cast<ASR::List_t>(ASRUtils::expr_type(x.m_target));
             std::string list_dc_func = c_ds_api->get_list_deepcopy_func(list_target);
@@ -2027,6 +2574,30 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                     } else {
                         src += alloc + indent + c_ds_api->get_deepcopy(m_target_type, value, target) + "\n";
                     }
+                } else if (!ASRUtils::is_array(m_target_type) &&
+                        ASR::is_a<ASR::String_t>(
+                            *ASRUtils::type_get_past_allocatable_pointer(m_target_type))) {
+                    ASR::String_t* target_str = ASR::down_cast<ASR::String_t>(
+                        ASRUtils::type_get_past_allocatable_pointer(m_target_type));
+                    std::string target_len_expr = "0";
+                    std::string is_deferred_str = "true";
+                    if (target_str->m_len_kind == ASR::string_length_kindType::ExpressionLength &&
+                            target_str->m_len != nullptr) {
+                        int64_t const_len = 0;
+                        if (ASRUtils::extract_value(target_str->m_len, const_len)) {
+                            target_len_expr = std::to_string(const_len);
+                        } else {
+                            std::string saved_src = src;
+                            self().visit_expr(*target_str->m_len);
+                            target_len_expr = src;
+                            src = saved_src + check_tmp_buffer();
+                        }
+                        is_deferred_str = "false";
+                    }
+                    src += alloc + indent
+                        + "_lfortran_strcpy_c_alloc(_lfortran_get_default_allocator(), &"
+                        + target + ", (int64_t)(" + target_len_expr + "), "
+                        + is_deferred_str + ", " + value + ");\n";
                 } else {
                     src += alloc + indent + c_ds_api->get_deepcopy(m_target_type, value, target) + "\n";
                 }
@@ -2034,7 +2605,6 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                 src += indent + c_ds_api->get_deepcopy(m_target_type, value, target) + "\n";
             }
         }
-        from_std_vector_helper.clear();
     }
 
     std::string cmo_convertor_single_element(
@@ -2348,19 +2918,183 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
     // designates (see visit_StructInstanceMember).
     void visit_BindReference(const ASR::BindReference_t &x) {
         std::string indent(indentation_level*indentation_spaces, ' ');
-        self().visit_expr(*x.m_variable);
-        std::string variable = std::move(src);
+        std::string variable;
+        if (c_scalar_allocatable(ASRUtils::expr_type(x.m_variable))) {
+            variable = c_scalar_allocatable_storage(x.m_variable);
+        } else {
+            self().visit_expr(*x.m_variable);
+            variable = std::move(src);
+        }
         std::string reference = reference_member_storage(
             *ASR::down_cast<ASR::StructInstanceMember_t>(x.m_reference));
         src = indent + reference + " = &(" + variable + ");\n";
     }
 
+    std::string c_pointer_association_value(ASR::expr_t* value) {
+        self().visit_expr(*value);
+        std::string rhs = std::move(src);
+        ASR::ttype_t* type = ASRUtils::expr_type(value);
+        ASR::ttype_t* storage_type =
+            ASRUtils::type_get_past_allocatable(type);
+        if (ASR::is_a<ASR::PointerNullConstant_t>(*value) ||
+                ASR::is_a<ASR::GetPointer_t>(*value) ||
+                ASRUtils::is_pointer(type) || ASRUtils::is_array(type) ||
+                ASRUtils::is_character(*type) ||
+                (ASR::is_a<ASR::StructType_t>(*storage_type) &&
+                 (ASR::is_a<ASR::Var_t>(*value) ||
+                  c_scalar_allocatable(type)))) {
+            return rhs;
+        }
+        return "&(" + rhs + ")";
+    }
+
     void visit_Associate(const ASR::Associate_t &x) {
         if (ASR::is_a<ASR::ArraySection_t>(*x.m_value)) {
             handle_array_section_association_to_pointer(x);
-        } else {
-            throw CodeGenError("Associate only implemented for ArraySection so far");
+            return;
         }
+        if (!is_c || x.m_form != ASR::pointer_bounds_formType::NoPointerBounds) {
+            throw CodeGenError("pointer bounds association is not supported by "
+                "the c backend yet", x.base.base.loc);
+        }
+        ASR::ttype_t* target_type = ASRUtils::expr_type(x.m_target);
+        if (!ASRUtils::is_pointer(target_type)) {
+            throw CodeGenError("association target is not a pointer",
+                x.base.base.loc);
+        }
+        self().visit_expr(*x.m_target);
+        std::string target = std::move(src);
+        std::string indent(indentation_level*indentation_spaces, ' ');
+        if (ASRUtils::is_array(target_type)) {
+            bool inline_target = c_inline_pointer_array_member(x.m_target);
+            bool borrowed_descriptor = inline_target;
+            if (ASR::is_a<ASR::Var_t>(*x.m_target)) {
+                borrowed_descriptor = ASRUtils::is_arg_dummy(
+                    ASRUtils::EXPR2VAR(x.m_target)->m_intent);
+            }
+            if (ASR::is_a<ASR::PointerNullConstant_t>(*x.m_value)) {
+                if (borrowed_descriptor) {
+                    src = indent + target + "->data = NULL;\n"
+                        + indent + target + "->is_allocated = false;\n";
+                } else {
+                    src = indent + "if (" + target + " != NULL) {\n"
+                        + indent + "    " + target + "->data = NULL;\n"
+                        + indent + "    " + target + "->is_allocated = false;\n"
+                        + indent + "}\n";
+                }
+                return;
+            }
+            ASR::ttype_t* value_type = ASRUtils::expr_type(x.m_value);
+            if (!ASRUtils::is_array(value_type) ||
+                    (ASR::is_a<ASR::StructInstanceMember_t>(*x.m_value) &&
+                     ASRUtils::extract_physical_type(value_type) ==
+                         ASR::array_physical_typeType::FixedSizeArray)) {
+                throw CodeGenError("association with this array designator is "
+                    "not supported by the c backend yet",
+                    x.m_value->base.loc);
+            }
+            self().visit_expr(*x.m_value);
+            std::string value = std::move(src);
+            std::string tmp_name =
+                current_scope->get_unique_name("_c_associate_value");
+            src = indent + "{\n"
+                + indent + "    const void* " + tmp_name +
+                    " = (const void*) (" + value + ");\n"
+                + indent + "    if (" + tmp_name + " != NULL) {\n";
+            if (!borrowed_descriptor) {
+                src += indent + "        if (" + target + " == NULL) " +
+                    target + " = (void*) _lfortran_calloc_alloc("
+                    "_lfortran_get_default_allocator(), 1, sizeof(*" +
+                    target + "));\n";
+            }
+            src += indent + "        memcpy(" + target + ", " + tmp_name +
+                    ", sizeof(*" + target + "));\n"
+                + indent + "        " + target + "->is_allocated = false;\n"
+                + indent + (borrowed_descriptor ? "    } else {\n" :
+                    "    } else if (" + target + " != NULL) {\n")
+                + indent + "        " + target + "->data = NULL;\n"
+                + indent + "        " + target + "->is_allocated = false;\n"
+                + indent + "    }\n"
+                + indent + "}\n";
+        } else {
+            src = indent + target + " = " +
+                c_pointer_association_value(x.m_value) + ";\n";
+        }
+    }
+
+    void visit_PointerAssociated(const ASR::PointerAssociated_t &x) {
+        if (!is_c) {
+            throw CodeGenError("associated is not supported by the cpp "
+                "backend yet", x.base.base.loc);
+        }
+        if (compiler_options.po.fast && x.m_value) {
+            self().visit_expr(*x.m_value);
+            return;
+        }
+        self().visit_expr(*x.m_ptr);
+        std::string ptr = std::move(src);
+        ASR::ttype_t* type = ASRUtils::expr_type(x.m_ptr);
+        if (ASRUtils::is_array(type)) {
+            std::string condition = "(" +
+                (c_inline_pointer_array_member(x.m_ptr) ? "" :
+                    ptr + " != NULL && ") +
+                ptr + "->data != NULL)";
+            if (x.m_tgt) {
+                self().visit_expr(*x.m_tgt);
+                std::string target = std::move(src);
+                int rank = ASRUtils::extract_n_dims_from_ttype(type);
+                CArrayMemberStorage storage = c_array_member_storage(x.m_tgt);
+                bool inline_data = storage == CArrayMemberStorage::InlineData;
+                std::vector<std::string> lengths(rank), strides(rank);
+                if (inline_data) {
+                    ASR::dimension_t* dims = nullptr;
+                    [[maybe_unused]] size_t target_rank =
+                        ASRUtils::extract_dimensions_from_ttype(
+                        ASRUtils::expr_type(x.m_tgt), dims);
+                    LCOMPILERS_ASSERT(target_rank == (size_t)rank);
+                    std::string stride = "1";
+                    for (int i = rank - 1; i >= 0; i--) {
+                        int64_t length = 0;
+                        [[maybe_unused]] bool constant_length =
+                            ASRUtils::extract_value(
+                                ASRUtils::expr_value(dims[i].m_length), length);
+                        LCOMPILERS_ASSERT(constant_length);
+                        lengths[i] = std::to_string(length);
+                        strides[i] = stride;
+                        stride = "(" + stride + "*" + lengths[i] + ")";
+                    }
+                } else {
+                    for (int i = 0; i < rank; i++) {
+                        std::string dim = target + "->dims[" +
+                            std::to_string(i) + "]";
+                        lengths[i] = dim + ".length";
+                        strides[i] = dim + ".stride";
+                    }
+                }
+                condition = "(" + condition +
+                    (storage != CArrayMemberStorage::Descriptor ? "" :
+                        " && " + target + " != NULL") +
+                    " && " + ptr + "->data == " + target +
+                    (inline_data ? "" : "->data") +
+                    " && " + ptr + "->n_dims == " +
+                    (inline_data ? std::to_string(rank) : target + "->n_dims");
+                for (int i = 0; i < rank; i++) {
+                    std::string dim = std::to_string(i);
+                    condition += " && " + lengths[i] + " > 0 && " +
+                        ptr + "->dims[" + dim + "].length == " + lengths[i] +
+                        " && " + ptr + "->dims[" + dim +
+                        "].stride == " + strides[i];
+                }
+                condition += ")";
+            }
+            src = condition;
+        } else if (x.m_tgt) {
+            src = "(" + ptr + " != NULL && " + ptr + " == " +
+                c_pointer_association_value(x.m_tgt) + ")";
+        } else {
+            src = "(" + ptr + " != NULL)";
+        }
+        last_expr_precedence = 2;
     }
 
     void visit_IntegerConstant(const ASR::IntegerConstant_t &x) {
@@ -2779,11 +3513,17 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
             return;
         }
         if (is_c) {
-            if ((sv->m_intent == ASRUtils::intent_in
-                || sv->m_intent == ASRUtils::intent_inout)
-                && ASRUtils::is_array(sv->m_type)
-                && ASRUtils::is_pointer(sv->m_type)) {
-                src = "(*" + std::string(ASR::down_cast<ASR::Variable_t>(s)->m_name) + ")";
+            if (c_scalar_allocatable(sv->m_type)) {
+                src = std::string(sv->m_name);
+                if (sv->m_intent == ASRUtils::intent_out ||
+                        sv->m_intent == ASRUtils::intent_inout ||
+                        sv->m_intent == ASRUtils::intent_unspecified) {
+                    src = "(*" + src + ")";
+                }
+                if (!c_scalar_allocatable_as_storage &&
+                        c_scalar_allocatable_value(sv->m_type)) {
+                    src = "(*" + src + ")";
+                }
             } else if ((sv->m_intent == ASRUtils::intent_inout
                 || sv->m_intent == ASRUtils::intent_out)
                 && !ASRUtils::is_aggregate_type(sv->m_type)) {
@@ -2801,7 +3541,10 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
     // member itself, which holds the address of a variable.
     std::string reference_member_storage(const ASR::StructInstanceMember_t& x) {
         std::string der_expr, member;
+        bool saved = c_scalar_allocatable_as_storage;
+        c_scalar_allocatable_as_storage = false;
         this->visit_expr(*x.m_v);
+        c_scalar_allocatable_as_storage = saved;
         der_expr = std::move(src);
         ASR::symbol_t* symbol = ASRUtils::symbol_get_past_external(x.m_m);
         member = ASRUtils::symbol_name(symbol);
@@ -2831,12 +3574,19 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         bool designates_value = ASR::is_a<ASR::ArrayItem_t>(*x.m_v) ||
             ASR::is_a<ASR::UnionInstanceMember_t>(*x.m_v) ||
             ASR::is_a<ASR::StructInstanceMember_t>(*x.m_v);
-        if (ASR::is_a<ASR::StructInstanceMember_t>(*x.m_v) &&
-                ASRUtils::get_reference_member(
-                    *ASR::down_cast<ASR::StructInstanceMember_t>(x.m_v))) {
-            // A referenced variable of derived type is designated by its
-            // address, as a Var of it is.
-            designates_value = false;
+        if (ASR::is_a<ASR::StructInstanceMember_t>(*x.m_v)) {
+            const ASR::StructInstanceMember_t &parent =
+                *ASR::down_cast<ASR::StructInstanceMember_t>(x.m_v);
+            ASR::ttype_t* parent_type = ASRUtils::expr_type(x.m_v);
+            // A referenced variable of derived type, and a pointer or
+            // allocatable scalar component, is designated by its address,
+            // as a Var of it is.
+            if (ASRUtils::get_reference_member(parent) ||
+                    (!ASRUtils::is_array(parent_type) &&
+                     (ASRUtils::is_pointer(parent_type) ||
+                      ASRUtils::is_allocatable(parent_type)))) {
+                designates_value = false;
+            }
         }
         if (designates_value) {
             return der_expr + "." + member;
@@ -2851,6 +3601,15 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         if (ASRUtils::get_reference_member(x)) {
             // A member of Reference type designates the variable whose
             // address it holds.
+            src = "(*" + src + ")";
+            last_expr_precedence = 2;
+        }
+        if (c_inline_pointer_array_member(x)) {
+            src = "(&(" + src + "))";
+            last_expr_precedence = 2;
+        }
+        if (!c_scalar_allocatable_as_storage &&
+                c_scalar_allocatable_value(x.m_type)) {
             src = "(*" + src + ")";
             last_expr_precedence = 2;
         }
@@ -3129,7 +3888,7 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         }
         std::string op_str = ASRUtils::cmpop_to_str(x.m_op);
         if( T::class_type == ASR::exprType::StringCompare && is_c ) {
-            src = "strcmp(" + left + ", " + right + ") " + op_str + " 0";
+            src = "_lfortran_str_compare_c(" + left + ", " + right + ")" + op_str + "0";
         } else {
             src += op_str;
             if (right_precedence <= last_expr_precedence) {
@@ -3241,6 +4000,35 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
 
     void visit_PointerNullConstant(const ASR::PointerNullConstant_t& /*x*/) {
         src = "NULL";
+    }
+
+    void visit_IntrinsicImpureFunction(const ASR::IntrinsicImpureFunction_t &x) {
+        if (is_c && x.m_impure_intrinsic_id ==
+                static_cast<int64_t>(
+                    ASRUtils::IntrinsicImpureFunctions::Allocated)) {
+            LCOMPILERS_ASSERT(x.n_args == 1 &&
+                ASRUtils::is_allocatable(ASRUtils::expr_type(x.m_args[0])));
+            std::string arg;
+            if (c_scalar_allocatable(ASRUtils::expr_type(x.m_args[0]))) {
+                arg = c_scalar_allocatable_storage(x.m_args[0]);
+            } else {
+                self().visit_expr(*x.m_args[0]);
+                arg = std::move(src);
+            }
+            if (ASRUtils::is_array(ASRUtils::expr_type(x.m_args[0]))) {
+                src = "(" + arg + " != NULL && " + arg +
+                    "->is_allocated)";
+            } else {
+                src = "(" + arg + " != NULL)";
+            }
+            last_expr_precedence = 2;
+            return;
+        }
+        throw CodeGenError(
+            ASRUtils::get_impure_intrinsic_name(x.m_impure_intrinsic_id)
+                + " is not implemented by the "
+                + (is_c ? "c" : "cpp") + " backend",
+            x.base.base.loc);
     }
 
     void visit_GetPointer(const ASR::GetPointer_t& x) {
@@ -3410,24 +4198,27 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         std::string indent(indentation_level*indentation_spaces, ' ');
         std::string out = "";
         for (size_t i=0; i<x.n_args; i++) {
-            ASR::symbol_t* tmp_sym = nullptr;
-            ASR::ttype_t* type = nullptr;
             ASR::expr_t* tmp_expr = x.m_args[i].m_a;
-            if( ASR::is_a<ASR::Var_t>(*tmp_expr) ) {
-                const ASR::Var_t* tmp_var = ASR::down_cast<ASR::Var_t>(tmp_expr);
-                tmp_sym = tmp_var->m_v;
-                type = ASRUtils::expr_type(tmp_expr);
-            } else {
-                throw CodeGenError("Cannot deallocate variables in expression " +
+            if (!ASR::is_a<ASR::Var_t>(*tmp_expr) &&
+                    !ASR::is_a<ASR::StructInstanceMember_t>(*tmp_expr)) {
+                throw CodeGenError("Cannot allocate expression " +
                                     ASRUtils::type_to_str_python_expr(ASRUtils::expr_type(tmp_expr), tmp_expr),
                                     tmp_expr->base.loc);
             }
-            std::string sym = ASRUtils::symbol_name(tmp_sym);
-            if (ASRUtils::is_array(type)) {
-                // The descriptor that the Var designates, also through a
-                // frame for a HostAssociated variable.
+            ASR::ttype_t* type = ASRUtils::expr_type(tmp_expr);
+            std::string sym;
+            if (c_scalar_allocatable(type)) {
+                sym = c_scalar_allocatable_storage(tmp_expr);
+            } else {
                 self().visit_expr(*tmp_expr);
-                sym = src;
+                sym = std::move(src);
+            }
+            if (ASRUtils::is_array(type)) {
+                if (is_c && !c_inline_pointer_array_member(tmp_expr)) {
+                    out += indent + "if (" + sym + " == NULL) " + sym +
+                        " = (void*) _lfortran_calloc_alloc(_lfortran_get_default_allocator(),"
+                        " 1, sizeof(*" + sym + "));\n";
+                }
                 std::string size_str = "1";
                 out += indent + sym + "->n_dims = " + std::to_string(x.m_args[i].n_dims) + ";\n";
                 std::string stride = "1";
@@ -3454,18 +4245,88 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                     out += stride + ";\n";
                     stride = "(" + stride + " * " + l + ")";
                 }
-                std::string ty = CUtils::get_c_type_from_ttype_t(
-                    ASRUtils::type_get_past_array(
-                        ASRUtils::type_get_past_allocatable(type)));
+                ASR::ttype_t* elem = ASRUtils::type_get_past_array(
+                    ASRUtils::type_get_past_allocatable_pointer(type));
+                std::string ty;
+                if (ASR::is_a<ASR::StructType_t>(*elem)) {
+                    ASR::symbol_t* derived = ASRUtils::symbol_get_past_external(
+                        ASRUtils::get_struct_sym_from_struct_expr(tmp_expr));
+                    LCOMPILERS_ASSERT(derived &&
+                        ASR::is_a<ASR::Struct_t>(*derived));
+                    ty = std::string("struct ") + ASRUtils::symbol_name(derived);
+                } else {
+                    ty = CUtils::get_c_type_from_ttype_t(elem);
+                }
                 size_str += "*sizeof(" + ty + ")";
-                out += indent + sym + "->data = (" + ty + "*) _lfortran_malloc_alloc(_lfortran_get_default_allocator(), " + size_str + ")";
+                out += indent + sym + "->data = (" + ty + "*) " +
+                    (is_c && ASR::is_a<ASR::StructType_t>(*elem)
+                        ? "_lfortran_calloc_alloc(_lfortran_get_default_allocator(), 1, "
+                        : "_lfortran_malloc_alloc(_lfortran_get_default_allocator(), ")
+                    + size_str + ")";
                 out += ";\n";
                 out += indent + sym + "->is_allocated = true;\n";
+            } else if (!is_c && ASRUtils::is_allocatable(type) &&
+                    ASRUtils::is_character(*type)) {
+                // A scalar string is a std::string in C++, so allocating it
+                // sizes the string to the requested length.
+                ASR::expr_t* len_expr = x.m_args[i].m_len_expr;
+                if (!len_expr) {
+                    len_expr = ASRUtils::get_string_type(type)->m_len;
+                }
+                if (!len_expr) {
+                    // An assumed-length dummy takes the length of the actual
+                    // argument, which a std::string& does not carry.
+                    throw CodeGenError("allocate of an assumed-length "
+                        "allocatable character is not supported by the C++ "
+                        "backend yet", x.m_args[i].loc);
+                }
+                self().visit_expr(*len_expr);
+                out += indent + sym + " = std::string(std::max<int64_t>("
+                    + src + ", 0), ' ');\n";
             } else {
-                std::string ty = CUtils::get_c_type_from_ttype_t(type), size_str;
-                size_str = "sizeof(" + ty + ")";
-                out += indent + sym + " = (" + ty + "*) _lfortran_malloc_alloc(_lfortran_get_default_allocator(), " + size_str + ")";
-                out += ";\n";
+                ASR::ttype_t* elem =
+                    ASRUtils::type_get_past_allocatable_pointer(type);
+                if (is_c && ASR::is_a<ASR::String_t>(*elem)) {
+                    ASR::String_t* str_type = ASR::down_cast<ASR::String_t>(elem);
+                    ASR::expr_t* len_expr = x.m_args[i].m_len_expr;
+                    if (!len_expr &&
+                            str_type->m_len_kind == ASR::string_length_kindType::ExpressionLength) {
+                        len_expr = str_type->m_len;
+                    }
+                    if (len_expr) {
+                        headers.insert("inttypes.h");
+                        self().visit_expr(*len_expr);
+                        std::string len_str = std::move(src);
+                        out += check_tmp_buffer();
+                        out += indent + "{\n";
+                        out += indent + "    int64_t __libasr_str_len = (int64_t)(" + len_str + ");\n";
+                        out += indent + "    if (__libasr_str_len < 0) __libasr_str_len = 0;\n";
+                        out += indent + "    " + sym +
+                            " = (char*) _lfortran_calloc_alloc(_lfortran_get_default_allocator(),"
+                            " (size_t)__libasr_str_len + 1, sizeof(char));\n";
+                        out += indent + "    if (__libasr_str_len > 0) memset(" + sym +
+                            ", ' ', (size_t)__libasr_str_len);\n";
+                        out += indent + "}\n";
+                    } else {
+                        out += indent + sym +
+                            " = (char*) _lfortran_calloc_alloc(_lfortran_get_default_allocator(),"
+                            " 1, sizeof(char));\n";
+                    }
+                } else {
+                    std::string ty;
+                    if (ASR::is_a<ASR::StructType_t>(*elem)) {
+                        ASR::symbol_t* derived = ASRUtils::symbol_get_past_external(
+                            ASRUtils::get_struct_sym_from_struct_expr(tmp_expr));
+                        LCOMPILERS_ASSERT(derived &&
+                            ASR::is_a<ASR::Struct_t>(*derived));
+                        ty = std::string("struct ") + ASRUtils::symbol_name(derived);
+                    } else {
+                        ty = CUtils::get_c_type_from_ttype_t(elem);
+                    }
+                    out += indent + sym + " = (" + ty +
+                        "*) _lfortran_calloc_alloc(_lfortran_get_default_allocator(),"
+                        " 1, sizeof(" + ty + "));\n";
+                }
             }
         }
         src = out;
@@ -3521,11 +4382,51 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
 
     void visit_ExplicitDeallocate(const ASR::ExplicitDeallocate_t &x) {
         std::string indent(indentation_level*indentation_spaces, ' ');
-        std::string out = indent + "// FIXME: deallocate(";
-        for (size_t i=0; i<x.n_vars; i++) {
-            out += deallocate_operand_name(x.m_vars[i]) + ", ";
+        if (!is_c) {
+            std::string out = indent + "// FIXME: deallocate(";
+            for (size_t i = 0; i < x.n_vars; i++) {
+                out += deallocate_operand_name(x.m_vars[i]) + ", ";
+            }
+            src = out + ");\n";
+            return;
         }
-        out += ");\n";
+        std::string out;
+        for (size_t i = 0; i < x.n_vars; i++) {
+            ASR::expr_t* operand = x.m_vars[i];
+            ASR::ttype_t* type = ASRUtils::expr_type(operand);
+            if (!ASRUtils::is_allocatable(type)) {
+                out += indent + "// FIXME: deallocate(" +
+                    deallocate_operand_name(operand) + ");\n";
+                continue;
+            }
+            if (x.m_stat || x.m_errmsg) {
+                throw CodeGenError("deallocate with stat or errmsg is not "
+                    "supported by the c backend yet", x.base.base.loc);
+            }
+            std::string value;
+            if (c_scalar_allocatable(type)) {
+                value = c_scalar_allocatable_storage(operand);
+            } else {
+                self().visit_expr(*operand);
+                value = std::move(src);
+            }
+            if (ASRUtils::is_array(type)) {
+                out += indent + "if (" + value + " != NULL && " + value +
+                    "->is_allocated) {\n";
+                out += indent + "    _lfortran_free_alloc("
+                    "_lfortran_get_default_allocator(), (char*)" + value +
+                    "->data);\n";
+                out += indent + "    " + value + "->data = NULL;\n";
+                out += indent + "    " + value + "->is_allocated = false;\n";
+            } else {
+                out += indent + "if (" + value + " != NULL) {\n";
+                out += indent + "    _lfortran_free_alloc("
+                    "_lfortran_get_default_allocator(), (char*)" + value +
+                    ");\n";
+                out += indent + "    " + value + " = NULL;\n";
+            }
+            out += indent + "}\n";
+        }
         src = out;
     }
 
@@ -3539,11 +4440,19 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
         src = out;
     }
 
+    // The condition that the SELECT CASE selector `lhs`, of type `t`, and
+    // the case value `rhs` satisfy the relation `op`
+    std::string select_case_compare(const std::string &lhs, const std::string &op,
+            const std::string &rhs, ASR::ttype_t* /*t*/) {
+        return lhs + " " + op + " " + rhs;
+    }
+
     void visit_Select(const ASR::Select_t& x)
     {
         std::string indent(indentation_level * indentation_spaces, ' ');
         this->visit_expr(*x.m_test);
         std::string var = std::move(src);
+        ASR::ttype_t *test_type = ASRUtils::expr_type(x.m_test);
         std::string out = indent + "if (";
         // Only a named SELECT CASE construct can be left by an EXIT.
         if (x.m_name != nullptr) {
@@ -3561,13 +4470,13 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                     if (j > 0)
                         out += " || ";
                     this->visit_expr(*case_stmt->m_test[j]);
-                    out += var + " == " + src;
+                    out += self().select_case_compare(var, "==", src, test_type);
                 }
                 out += ") {\n";
                 bracket_open--;
                 indentation_level += 1;
                 for (size_t j = 0; j < case_stmt->n_body; j++) {
-                    this->visit_stmt(*case_stmt->m_body[j]);
+                    self().visit_stmt(*case_stmt->m_body[j]);
                     out += src;
                 }
                 out += indent + "}\n";
@@ -3590,17 +4499,18 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                     throw Abort();
                 }
                 if (left.empty()) {
-                    out += var + " <= " + right;
+                    out += self().select_case_compare(var, "<=", right, test_type);
                 } else if (right.empty()) {
-                    out += var + " >= " + left;
+                    out += self().select_case_compare(var, ">=", left, test_type);
                 } else {
-                    out += left + " <= " + var + " <= " + right;
+                    out += "(" + self().select_case_compare(var, ">=", left, test_type)
+                        + " && " + self().select_case_compare(var, "<=", right, test_type) + ")";
                 }
                 out += ") {\n";
                 bracket_open--;
                 indentation_level += 1;
                 for (size_t j = 0; j < case_stmt_range->n_body; j++) {
-                    this->visit_stmt(*case_stmt_range->m_body[j]);
+                    self().visit_stmt(*case_stmt_range->m_body[j]);
                     out += src;
                 }
                 out += indent + "}\n";
@@ -3611,7 +4521,7 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
             out += indent + "else {\n";
             indentation_level += 1;
             for (size_t i = 0; i < x.n_default; i++) {
-                this->visit_stmt(*x.m_default[i]);
+                self().visit_stmt(*x.m_default[i]);
                 out += src;
             }
             out += indent + "}\n";
@@ -3670,7 +4580,7 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
 
     void visit_GoToTarget(const ASR::GoToTarget_t &x) {
         std::string goto_c_name = "__c__goto__" + std::string(x.m_name);
-        src = goto_c_name + ":\n";
+        src = goto_c_name + ": ;\n";
     }
 
     void visit_Stop(const ASR::Stop_t &x) {
@@ -4054,6 +4964,27 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
             out += func_name; break;                                            \
         }
 
+    std::string intrinsic_arg(const ASR::IntrinsicElementalFunction_t &x,
+            size_t i) {
+        LCOMPILERS_ASSERT(i < x.n_args);
+        this->visit_expr(*x.m_args[i]);
+        return src;
+    }
+
+    // The real part of a complex argument, any other argument unchanged
+    std::string real_part_of_intrinsic_arg(
+            const ASR::IntrinsicElementalFunction_t &x, size_t i) {
+        std::string a = intrinsic_arg(x, i);
+        if (!ASRUtils::is_complex(*ASRUtils::expr_type(x.m_args[i]))) {
+            return a;
+        }
+        if (is_c) {
+            headers.insert("complex.h");
+            return "creal(" + a + ")";
+        }
+        return "std::real(" + a + ")";
+    }
+
     void visit_IntrinsicElementalFunction(const ASR::IntrinsicElementalFunction_t &x) {
         CHECK_FAST_C_CPP(compiler_options, x);
         std::string out;
@@ -4082,7 +5013,12 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
             SET_INTRINSIC_NAME(Exp, "exp");
             SET_INTRINSIC_NAME(Exp2, "exp2");
             SET_INTRINSIC_NAME(Expm1, "expm1");
+            SET_INTRINSIC_NAME(Log, "log");
+            SET_INTRINSIC_NAME(Log10, "log10");
+            SET_INTRINSIC_NAME(Erf, "erf");
+            SET_INTRINSIC_NAME(Erfc, "erfc");
             SET_INTRINSIC_NAME(Trunc, "trunc");
+            SET_INTRINSIC_NAME(Isnan, "isnan");
             SET_INTRINSIC_NAME(Fix, "fix");
             SET_INTRINSIC_NAME(FloorDiv, "floordiv");
             SET_INTRINSIC_NAME(Char, "char");
@@ -4091,6 +5027,10 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
             SET_INTRINSIC_NAME(SubstrIndex, "index");
             SET_INTRINSIC_NAME(StringLenTrim, "len_trim");
             SET_INTRINSIC_NAME(StringTrim, "trim");
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Ichar)) : {
+                lower_ichar(x.m_args[0], x.m_type);
+                return;
+            }
             case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::FMA)) : {
                 this->visit_expr(*x.m_args[0]);
                 std::string a = src;
@@ -4133,6 +5073,86 @@ PyMODINIT_FUNC PyInit_lpython_module_)" + fn_name + R"((void) {
                     }
                 }
                 src = result;
+                return;
+            }
+            SET_INTRINSIC_NAME(Sqrt, "sqrt");
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Floor)) :
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Ceiling)) :
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Nint)) : {
+                std::string func = "round";
+                if (x.m_intrinsic_id == static_cast<int64_t>(
+                        ASRUtils::IntrinsicElementalFunctions::Floor)) {
+                    func = "floor";
+                } else if (x.m_intrinsic_id == static_cast<int64_t>(
+                        ASRUtils::IntrinsicElementalFunctions::Ceiling)) {
+                    func = "ceil";
+                }
+                headers.insert("math.h");
+                std::string a = intrinsic_arg(x, 0);
+                src = "(" + CUtils::get_c_type_from_ttype_t(x.m_type) + ")(" + func + "(" + a + "))";
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Real)) : {
+                std::string a = real_part_of_intrinsic_arg(x, 0);
+                src = "(" + CUtils::get_c_type_from_ttype_t(x.m_type) + ")(" + a + ")";
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Int)) : {
+                std::string a = real_part_of_intrinsic_arg(x, 0);
+                src = "(" + CUtils::get_c_type_from_ttype_t(x.m_type) + ")(" + a + ")";
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Atan2)) : {
+                headers.insert("math.h");
+                std::string y_arg = intrinsic_arg(x, 0);
+                std::string x_arg = intrinsic_arg(x, 1);
+                src = "atan2(" + y_arg + ", " + x_arg + ")";
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Sign)) : {
+                std::string a = intrinsic_arg(x, 0);
+                std::string b = intrinsic_arg(x, 1);
+                if (ASRUtils::is_real(*x.m_type)) {
+                    headers.insert("math.h");
+                    src = "copysign(fabs(" + a + "), " + b + ")";
+                } else {
+                    src = c_utils_functions->get_integer_sign(
+                        CUtils::get_c_type_from_ttype_t(x.m_type)) + "(" + a + ", " + b + ")";
+                }
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Mod)) :
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Modulo)) : {
+                std::string a = intrinsic_arg(x, 0);
+                std::string p = intrinsic_arg(x, 1);
+                bool is_real = ASRUtils::is_real(*x.m_type);
+                if (is_real) {
+                    headers.insert("math.h");
+                }
+                if (x.m_intrinsic_id == static_cast<int64_t>(
+                        ASRUtils::IntrinsicElementalFunctions::Mod)) {
+                    // C's `%` and `fmod` truncate towards zero, like MOD
+                    src = is_real ? "fmod(" + a + ", " + p + ")"
+                        : "((" + a + ") % (" + p + "))";
+                } else {
+                    std::string type = CUtils::get_c_type_from_ttype_t(x.m_type);
+                    src = c_utils_functions->get_modulo(type, is_real)
+                        + "(" + a + ", " + p + ")";
+                }
+                last_expr_precedence = 2;
+                return;
+            }
+            case (static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Merge)) : {
+                std::string tsource = intrinsic_arg(x, 0);
+                std::string fsource = intrinsic_arg(x, 1);
+                std::string mask = intrinsic_arg(x, 2);
+                src = "((" + mask + ") ? (" + tsource + ") : (" + fsource + "))";
+                last_expr_precedence = 2;
                 return;
             }
             default : {

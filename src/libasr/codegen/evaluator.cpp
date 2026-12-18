@@ -1,9 +1,13 @@
 #include <algorithm>
+#include <csetjmp>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <fstream>
 #include <optional>
+#include <type_traits>
+
+#include <libasr/runtime/lfortran_interrupt.h>
 
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/ADT/STLExtras.h>
@@ -26,6 +30,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
 #include <llvm/Support/Casting.h>
+#include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/ManagedStatic.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -591,6 +596,94 @@ CodeGenOptLevel codegen_opt_level(const LLVMTargetConfig &config)
     return CodeGenOptLevel::None;
 }
 
+RM_OPTIONAL_TYPE<llvm::CodeModel::Model> to_llvm_code_model(
+    CodeModel code_model)
+{
+    switch (code_model) {
+        case CodeModel::Default: return {};
+        case CodeModel::Tiny:
+#if LLVM_VERSION_MAJOR >= 8
+            return llvm::CodeModel::Tiny;
+#else
+            return {};
+#endif
+        case CodeModel::Small: return llvm::CodeModel::Small;
+        case CodeModel::Kernel: return llvm::CodeModel::Kernel;
+        case CodeModel::Medium: return llvm::CodeModel::Medium;
+        case CodeModel::Large: return llvm::CodeModel::Large;
+    }
+    return {};
+}
+
+void validate_code_model(const llvm::Triple &triple, CodeModel code_model)
+{
+    if (code_model == CodeModel::Default) {
+        return;
+    }
+#if LLVM_VERSION_MAJOR < 8
+    if (code_model == CodeModel::Tiny) {
+        throw LCompilersException(
+            "code model 'tiny' is not supported by LLVM "
+            + std::to_string(LLVM_VERSION_MAJOR));
+    }
+#endif
+    if (triple.isAArch64()) {
+        if (code_model == CodeModel::Small) {
+            return;
+        }
+        if (code_model == CodeModel::Tiny) {
+            if (triple.isOSBinFormatELF()) {
+                return;
+            }
+            throw LCompilersException(
+                "code model 'tiny' is only supported on ELF for target '"
+                + triple.str() + "'");
+        }
+        if (code_model == CodeModel::Large) {
+            if (!triple.isOSBinFormatCOFF()) {
+                return;
+            }
+            throw LCompilersException(
+                "code model 'large' is not supported on COFF for target '"
+                + triple.str() + "'");
+        }
+        throw LCompilersException("unsupported code model '"
+            + code_model_to_string(code_model) + "' for target '"
+            + triple.str() + "'");
+    }
+    if (triple.getArch() == llvm::Triple::x86) {
+        if (code_model == CodeModel::Small) {
+            return;
+        }
+        throw LCompilersException("unsupported code model '"
+            + code_model_to_string(code_model) + "' for target '"
+            + triple.str() + "'");
+    }
+    if (triple.getArch() == llvm::Triple::x86_64) {
+        if (code_model == CodeModel::Tiny) {
+            throw LCompilersException("unsupported code model 'tiny' for target '"
+                + triple.str() + "'");
+        }
+#if LLVM_VERSION_MAJOR < 11
+        // The x86-64 backend of LLVM 7-10 crashes lowering a constant pool
+        // load (e.g. a floating-point literal) in position independent code
+        // under the medium model.
+        if (code_model == CodeModel::Medium) {
+            throw LCompilersException(
+                "code model 'medium' is not supported for target '"
+                + triple.str() + "' by LLVM "
+                + std::to_string(LLVM_VERSION_MAJOR));
+        }
+#endif
+        return;
+    }
+    if (code_model == CodeModel::Tiny || code_model == CodeModel::Kernel) {
+        throw LCompilersException("unsupported code model '"
+            + code_model_to_string(code_model) + "' for target '"
+            + triple.str() + "'");
+    }
+}
+
 std::unique_ptr<llvm::TargetMachine> create_target_machine(
     const LLVMTargetConfig &config)
 {
@@ -602,6 +695,7 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(
         options.AllowFPOpFusion = llvm::FPOpFusion::Fast;
     }
     llvm::Triple triple(config.triple);
+    validate_code_model(triple, config.code_model);
     // ELF startup code runs .init_array. LLD leaves .ctors as its own section,
     // so constructors there never run. Clang emits .init_array on ELF.
     if (triple.isOSBinFormatELF()) {
@@ -616,7 +710,8 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(
     bool is_wasm = is_wasm_triple(triple);
     RM_OPTIONAL_TYPE<llvm::Reloc::Model> relocation_model
         = is_wasm ? llvm::Reloc::Model::Static : llvm::Reloc::Model::PIC_;
-    RM_OPTIONAL_TYPE<llvm::CodeModel::Model> code_model;
+    RM_OPTIONAL_TYPE<llvm::CodeModel::Model> code_model
+        = to_llvm_code_model(config.code_model);
     llvm::TargetMachine *machine = target->createTargetMachine(
 #if LLVM_VERSION_MAJOR >= 21
         llvm::Triple(config.triple),
@@ -629,6 +724,13 @@ std::unique_ptr<llvm::TargetMachine> create_target_machine(
         throw LCompilersException("could not create target machine for '"
             + config.triple + "'");
     }
+#if LLVM_VERSION_MAJOR >= 18
+    // Match GCC/Clang's 64 KiB large-data threshold on x86-64 ELF so small
+    // globals keep PC-relative addressing while large arrays go to .lbss/.ldata.
+    if (config.uses_x86_64_elf_large_data()) {
+        machine->setLargeDataThreshold(x86_64_large_data_threshold);
+    }
+#endif
     // At -O0 the AArch64 backend selects GlobalISel (clang uses it too), whose
     // localizer scans a basic block linearly for each value it moves, so code
     // generation time is quadratic in the size of large blocks. Select
@@ -650,8 +752,31 @@ LLVMTargetConfig resolve_target_only(const std::string &target)
 
 } // namespace
 
+bool LLVMTargetConfig::uses_x86_64_elf_large_data() const
+{
+    if (code_model != CodeModel::Medium && code_model != CodeModel::Large) {
+        return false;
+    }
+    llvm::Triple target_triple(triple);
+    return target_triple.getArch() == llvm::Triple::x86_64
+        && target_triple.isOSBinFormatELF();
+}
+
 void LLVMTargetConfig::apply_target_attributes(llvm::Module &module) const
 {
+#if LLVM_VERSION_MAJOR >= 8
+    if (auto llvm_code_model = to_llvm_code_model(code_model)) {
+        if (!module.getModuleFlag("Code Model")) {
+            module.setCodeModel(*llvm_code_model);
+        }
+    }
+#endif
+#if LLVM_VERSION_MAJOR >= 18
+    if (uses_x86_64_elf_large_data()
+            && !module.getModuleFlag("Large Data Threshold")) {
+        module.setLargeDataThreshold(x86_64_large_data_threshold);
+    }
+#endif
     for (llvm::Function &function: module) {
         if (function.isDeclaration()) {
             continue;
@@ -772,14 +897,16 @@ LLVMTargetConfig resolve_llvm_target_config(
 
     LLVMTargetConfig config;
     config.fast = compiler_options.po.fast;
-    config.fast_math = compiler_options.po.fast
+    config.fast_math = compiler_options.po.assume_no_runtime_errors()
         && !compiler_options.po.no_fast_math;
+    config.code_model = compiler_options.code_model;
     config.triple = compiler_options.target.empty()
         ? apply_macos_deployment_target(llvm::sys::getDefaultTargetTriple())
         : llvm::Triple::normalize(compiler_options.target);
     llvm::Triple triple(config.triple);
     config.host_target = is_host_target(triple);
     const llvm::Target *target = get_llvm_target(config.triple);
+    validate_code_model(triple, config.code_model);
 
     std::string march = compiler_options.march;
     std::string mcpu = compiler_options.mcpu;
@@ -836,6 +963,12 @@ LLVMTargetConfig resolve_llvm_target_config(
     if (march.empty() && resolved_cpu.empty()
             && triple.getArch() == llvm::Triple::x86_64) {
         config.cpu = "x86-64";
+    }
+#endif
+#if LLVM_VERSION_MAJOR >= 19
+    if (compiler_options.po.fast && triple.getArch() == llvm::Triple::x86_64) {
+        features.push_back("+prefer-no-gather");
+        features.push_back("+prefer-no-scatter");
     }
 #endif
     config.features = join_features(features);
@@ -992,6 +1125,50 @@ LLVMEvaluator::~LLVMEvaluator()
 {
     jit.reset();
     context.reset();
+}
+
+#if !defined(__EMSCRIPTEN__) && (defined(__linux__) || defined(__APPLE__)) \
+        && (defined(__x86_64__) || defined(__aarch64__))
+bool LLVMEvaluator::interrupt_supported() { return true; }
+
+LLVMEvaluator::CallStatus LLVMEvaluator::run_interruptible(
+        void (*fn)(void *), void *context) {
+    if (_lfortran_cell_interrupt_requested()) return CallStatus::interrupted;
+    jmp_buf env;
+    // longjmp returns here: with 1 from an interrupt, with 2 from a runtime
+    // error. A local changed after setjmp would be indeterminate, so this
+    // buffer is not written again. setjmp's value may only be tested.
+    switch (setjmp(env)) {
+        case 0:
+            break;
+        case 2:
+            _lfortran_set_interrupt_env(nullptr);
+            return CallStatus::failed;
+        default:
+            _lfortran_set_interrupt_env(nullptr);
+            return CallStatus::interrupted;
+    }
+    _lfortran_set_interrupt_env(&env);
+    fn(context);
+    _lfortran_set_interrupt_env(nullptr);
+    return CallStatus::completed;
+}
+#else
+bool LLVMEvaluator::interrupt_supported() { return false; }
+
+LLVMEvaluator::CallStatus LLVMEvaluator::run_interruptible(
+        void (*fn)(void *), void *context) {
+    fn(context);
+    return CallStatus::completed;
+}
+#endif
+
+void LLVMEvaluator::request_interrupt() {
+    _lfortran_set_cell_interrupt(1);
+}
+
+void LLVMEvaluator::clear_interrupt() {
+    _lfortran_set_cell_interrupt(0);
 }
 
 void LLVMEvaluator::configure_module(llvm::Module &module) const
@@ -1351,6 +1528,36 @@ private:
 };
 #endif
 
+#if LLVM_VERSION_MAJOR >= 17
+// Raise SimpleLoopUnswitch's cost threshold and the locally-hot (loop-nested)
+// callsite inlining threshold during optimization without inflating cold or
+// top-level callsite inlining. LLVM has no per-pass settings for these in
+// PassBuilder, only command line options, which the destructor resets.
+class LoopUnswitchThresholdGuard {
+public:
+    LoopUnswitchThresholdGuard() {
+        auto &options = llvm::cl::getRegisteredOptions();
+        auto set_opt = [&](const char *name, const char *val,
+                           llvm::cl::Option *&slot) {
+            auto it = options.find(name);
+            if (it != options.end() && it->second->getNumOccurrences() == 0) {
+                slot = it->second;
+                slot->addOccurrence(0, name, val);
+            }
+        };
+        set_opt("unswitch-threshold", "200", unswitch_option);
+        set_opt("locally-hot-callsite-threshold", "800", hot_inline_option);
+    }
+    ~LoopUnswitchThresholdGuard() {
+        if (unswitch_option) unswitch_option->reset();
+        if (hot_inline_option) hot_inline_option->reset();
+    }
+private:
+    llvm::cl::Option *unswitch_option = nullptr;
+    llvm::cl::Option *hot_inline_option = nullptr;
+};
+#endif
+
 #if LLVM_VERSION_MAJOR < 9
 // IndVarSimplify in LLVM 7 and 8 can mark the increment of a loop counter
 // that starts at -1 (a DO loop starting at 0) as `nuw`. Unrolling an inner
@@ -1370,6 +1577,110 @@ static void disable_upper_bound_unrolling() {
 }
 #endif
 
+#if LLVM_VERSION_MAJOR >= 21 && defined(__linux__) && defined(__GLIBC__)
+template <typename TargetMachineT>
+static const llvm::MCSubtargetInfo *get_mc_subtarget_info(
+        const TargetMachineT &tm) {
+    const auto &sti = tm.getMCSubtargetInfo();
+    if constexpr (std::is_pointer_v<std::decay_t<decltype(sti)>>) {
+        return sti;
+    } else {
+        return &sti;
+    }
+}
+#endif
+
+#if LLVM_VERSION_MAJOR >= 17 && LLVM_VERSION_MAJOR < 22
+template <typename T>
+auto add_glibc_libmvec_impl(T &tlii, const llvm::Triple &triple, int)
+    -> decltype(tlii.addVectorizableFunctionsFromVecLib(T::LIBMVEC, triple)) {
+    tlii.addVectorizableFunctionsFromVecLib(T::LIBMVEC, triple);
+}
+
+template <typename T>
+auto add_glibc_libmvec_impl(T &tlii, const llvm::Triple &triple, long)
+    -> decltype(tlii.addVectorizableFunctionsFromVecLib(T::LIBMVEC_X86, triple)) {
+    if (triple.isX86()) {
+        tlii.addVectorizableFunctionsFromVecLib(T::LIBMVEC_X86, triple);
+    }
+}
+#endif
+
+#if LLVM_VERSION_MAJOR >= 17 && defined(__linux__) && defined(__GLIBC__)
+static void add_glibc_libmvec(llvm::TargetLibraryInfoImpl &tlii,
+        const llvm::Triple &triple) {
+#if LLVM_VERSION_MAJOR >= 19 && \
+    (__GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 35))
+    // LLVM 19+ maps tan to libmvec on x86, but glibc only added the libmvec
+    // tan variants in 2.35. Programs are linked against the glibc LFortran is
+    // built with (e.g. the 2.28 sysroot of conda), so with an older glibc the
+    // x86 entries LLVM uses are registered without tan.
+    if (triple.isX86()) {
+        auto desc = [](const char *scalar, const char *vector, unsigned vf,
+                const char *vabi) -> llvm::VecDesc {
+#if LLVM_VERSION_MAJOR >= 21
+            return {scalar, vector, llvm::ElementCount::getFixed(vf), false,
+                vabi, std::nullopt};
+#else
+            return {scalar, vector, llvm::ElementCount::getFixed(vf), false,
+                vabi};
+#endif
+        };
+        static const llvm::VecDesc glibc_2_22_libmvec_x86[] = {
+            desc("sin", "_ZGVbN2v_sin", 2, "_ZGV_LLVM_N2v"),
+            desc("sin", "_ZGVdN4v_sin", 4, "_ZGV_LLVM_N4v"),
+            desc("sinf", "_ZGVbN4v_sinf", 4, "_ZGV_LLVM_N4v"),
+            desc("sinf", "_ZGVdN8v_sinf", 8, "_ZGV_LLVM_N8v"),
+            desc("llvm.sin.f64", "_ZGVbN2v_sin", 2, "_ZGV_LLVM_N2v"),
+            desc("llvm.sin.f64", "_ZGVdN4v_sin", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.sin.f32", "_ZGVbN4v_sinf", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.sin.f32", "_ZGVdN8v_sinf", 8, "_ZGV_LLVM_N8v"),
+            desc("cos", "_ZGVbN2v_cos", 2, "_ZGV_LLVM_N2v"),
+            desc("cos", "_ZGVdN4v_cos", 4, "_ZGV_LLVM_N4v"),
+            desc("cosf", "_ZGVbN4v_cosf", 4, "_ZGV_LLVM_N4v"),
+            desc("cosf", "_ZGVdN8v_cosf", 8, "_ZGV_LLVM_N8v"),
+            desc("llvm.cos.f64", "_ZGVbN2v_cos", 2, "_ZGV_LLVM_N2v"),
+            desc("llvm.cos.f64", "_ZGVdN4v_cos", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.cos.f32", "_ZGVbN4v_cosf", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.cos.f32", "_ZGVdN8v_cosf", 8, "_ZGV_LLVM_N8v"),
+            desc("pow", "_ZGVbN2vv_pow", 2, "_ZGV_LLVM_N2vv"),
+            desc("pow", "_ZGVdN4vv_pow", 4, "_ZGV_LLVM_N4vv"),
+            desc("powf", "_ZGVbN4vv_powf", 4, "_ZGV_LLVM_N4vv"),
+            desc("powf", "_ZGVdN8vv_powf", 8, "_ZGV_LLVM_N8vv"),
+            desc("llvm.pow.f64", "_ZGVbN2vv_pow", 2, "_ZGV_LLVM_N2vv"),
+            desc("llvm.pow.f64", "_ZGVdN4vv_pow", 4, "_ZGV_LLVM_N4vv"),
+            desc("llvm.pow.f32", "_ZGVbN4vv_powf", 4, "_ZGV_LLVM_N4vv"),
+            desc("llvm.pow.f32", "_ZGVdN8vv_powf", 8, "_ZGV_LLVM_N8vv"),
+            desc("exp", "_ZGVbN2v_exp", 2, "_ZGV_LLVM_N2v"),
+            desc("exp", "_ZGVdN4v_exp", 4, "_ZGV_LLVM_N4v"),
+            desc("expf", "_ZGVbN4v_expf", 4, "_ZGV_LLVM_N4v"),
+            desc("expf", "_ZGVdN8v_expf", 8, "_ZGV_LLVM_N8v"),
+            desc("llvm.exp.f64", "_ZGVbN2v_exp", 2, "_ZGV_LLVM_N2v"),
+            desc("llvm.exp.f64", "_ZGVdN4v_exp", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.exp.f32", "_ZGVbN4v_expf", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.exp.f32", "_ZGVdN8v_expf", 8, "_ZGV_LLVM_N8v"),
+            desc("log", "_ZGVbN2v_log", 2, "_ZGV_LLVM_N2v"),
+            desc("log", "_ZGVdN4v_log", 4, "_ZGV_LLVM_N4v"),
+            desc("logf", "_ZGVbN4v_logf", 4, "_ZGV_LLVM_N4v"),
+            desc("logf", "_ZGVdN8v_logf", 8, "_ZGV_LLVM_N8v"),
+            desc("llvm.log.f64", "_ZGVbN2v_log", 2, "_ZGV_LLVM_N2v"),
+            desc("llvm.log.f64", "_ZGVdN4v_log", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.log.f32", "_ZGVbN4v_logf", 4, "_ZGV_LLVM_N4v"),
+            desc("llvm.log.f32", "_ZGVdN8v_logf", 8, "_ZGV_LLVM_N8v"),
+        };
+        tlii.addVectorizableFunctions(glibc_2_22_libmvec_x86);
+        return;
+    }
+#endif
+#if LLVM_VERSION_MAJOR >= 22
+    tlii.addVectorizableFunctionsFromVecLib(
+        llvm::VectorLibrary::LIBMVEC, triple);
+#else
+    add_glibc_libmvec_impl(tlii, triple, 0);
+#endif
+}
+#endif
+
 void LLVMEvaluator::opt(llvm::Module &m) {
     configure_module(m);
 #if LLVM_VERSION_MAJOR >= 13
@@ -1377,6 +1688,7 @@ void LLVMEvaluator::opt(llvm::Module &m) {
 #endif
 
 #if LLVM_VERSION_MAJOR >= 17
+    LoopUnswitchThresholdGuard unswitch_threshold_guard;
     llvm::LoopAnalysisManager LAM;
     llvm::FunctionAnalysisManager FAM;
     llvm::CGSCCAnalysisManager CGAM;
@@ -1387,6 +1699,62 @@ void LLVMEvaluator::opt(llvm::Module &m) {
     PTO.LoopVectorization = true;
     PTO.SLPVectorization = true;
     llvm::PassBuilder PB = llvm::PassBuilder(TM.get(), PTO);
+#if defined(__linux__) && defined(__GLIBC__)
+    const llvm::Triple &triple = TM->getTargetTriple();
+    // libmvec is less accurate than libm (up to 4 ulp), so it is only used
+    // where fast-math allows results to change.
+    if (target_config.fast_math && triple.isOSLinux()
+            && triple.isGNUEnvironment()) {
+        bool use_libmvec = true;
+        if (is_host_target(triple)) {
+            // Ensure libmvec symbols are resolvable by OrcJIT (e.g. REPL or
+            // JIT execution) and confirm libmvec.so.1 exists on this host
+            // (AArch64 glibc < 2.38 does not ship libmvec). In AOT mode the
+            // linker pulls libmvec.so.1 in via glibc's libm.so script.
+            static const bool libmvec_available =
+                !llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+                    "libmvec.so.1");
+            use_libmvec = libmvec_available;
+        }
+        if (use_libmvec) {
+            llvm::TargetLibraryInfoImpl TLII(triple);
+            add_glibc_libmvec(TLII, triple);
+#if LLVM_VERSION_MAJOR >= 21
+            if (triple.isX86()
+                    && get_mc_subtarget_info(*TM)->checkFeatures("+avx512f")) {
+                // LLVM's LIBMVEC preset covers SSE2/AVX2 widths; register the
+                // glibc 2.22+ AVX-512 entries explicitly for 512-bit loops.
+                static const llvm::VecDesc avx512_libmvec[] = {
+                    {"exp", "_ZGVeN8v_exp", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"llvm.exp.f64", "_ZGVeN8v_exp", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"expf", "_ZGVeN16v_expf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"llvm.exp.f32", "_ZGVeN16v_expf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"log", "_ZGVeN8v_log", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"llvm.log.f64", "_ZGVeN8v_log", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"logf", "_ZGVeN16v_logf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"llvm.log.f32", "_ZGVeN16v_logf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"sin", "_ZGVeN8v_sin", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"llvm.sin.f64", "_ZGVeN8v_sin", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"sinf", "_ZGVeN16v_sinf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"llvm.sin.f32", "_ZGVeN16v_sinf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"cos", "_ZGVeN8v_cos", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"llvm.cos.f64", "_ZGVeN8v_cos", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8v", std::nullopt},
+                    {"cosf", "_ZGVeN16v_cosf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"llvm.cos.f32", "_ZGVeN16v_cosf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16v", std::nullopt},
+                    {"pow", "_ZGVeN8vv_pow", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8vv", std::nullopt},
+                    {"llvm.pow.f64", "_ZGVeN8vv_pow", llvm::ElementCount::getFixed(8), false, "_ZGV_LLVM_N8vv", std::nullopt},
+                    {"powf", "_ZGVeN16vv_powf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16vv", std::nullopt},
+                    {"llvm.pow.f32", "_ZGVeN16vv_powf", llvm::ElementCount::getFixed(16), false, "_ZGV_LLVM_N16vv", std::nullopt},
+                };
+                TLII.addVectorizableFunctions(avx512_libmvec);
+            }
+#endif
+            FAM.registerPass([TLII = std::move(TLII)] {
+                return llvm::TargetLibraryAnalysis(TLII);
+            });
+        }
+    }
+#endif
     PB.registerModuleAnalyses(MAM);
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerFunctionAnalyses(FAM);

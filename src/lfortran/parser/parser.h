@@ -27,10 +27,12 @@ public:
     bool continue_compilation;
 
     Parser(Allocator &al, diag::Diagnostics &diagnostics, const bool &fixed_form=false,
-        const bool &continue_compilation=false, const bool &openmp=false)
+        const bool &continue_compilation=false, const bool &openmp=false,
+        const bool &c_preprocessor=false)
             : diag{diagnostics}, m_a{al}, fixed_form{fixed_form},
             continue_compilation(continue_compilation) {
         m_tokenizer.openmp_enabled = openmp;
+        m_tokenizer.c_preprocessor = c_preprocessor;
         result.reserve(al, 32);
     }
 
@@ -48,21 +50,33 @@ Result<AST::TranslationUnit_t*> parse(Allocator &al,
     const CompilerOptions &co,
     uint32_t loc_offset=0);
 
+// The parser represents an implicit main program's terminator as a Name.
+bool is_program_end(const AST::Name_t *name);
+
 // Tokenizes the `input` and return a list of tokens
 Result<std::vector<int>> tokens(Allocator &al, const std::string &input,
         diag::Diagnostics &diagnostics,
         std::vector<YYSTYPE> *stypes,
         std::vector<Location> *locations,
         bool fixed_form,
-        bool continue_compilation = false);
+        bool continue_compilation = false,
+        bool c_preprocessor = false);
 
 // Converts token number to text
 std::string token2text(const int token);
 
-// With `openmp`, free-form `!$` conditional compilation lines are compiled
+// Moves the locations of the diagnostics from `first` on by `offset`
+void shift_diagnostics(diag::Diagnostics &diagnostics, size_t first,
+        uint32_t offset);
+
+// With `openmp`, free-form `!$` conditional compilation lines are compiled.
+// `c_preprocessor` (`--cpp` was given) selects the warning for an ignored
+// directive line, also in a file read by Fortran INCLUDE, which the C
+// preprocessor does not read. In fixed form, text after column
+// `fixed_form_line_length` is ignored; 0 means the whole line is used.
 Result<std::string> prescan(const std::string &s, LocationManager &lm,
-        bool fixed_form, bool openmp,
-        std::vector<std::filesystem::path> &include_dirs,
+        bool fixed_form, int fixed_form_line_length, bool openmp,
+        bool c_preprocessor, std::vector<std::filesystem::path> &include_dirs,
         diag::Diagnostics &diagnostics);
 
 } // namespace LCompilers::LFortran
