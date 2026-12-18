@@ -2751,6 +2751,7 @@ RUN(NAME parameter_37 LABELS gfortran llvm) # substring of a parameter array ele
 RUN(NAME parameter_38 LABELS gfortran llvm) # separate PARAMETER statement broadcasting a scalar to an array
 RUN(NAME parameter_39 LABELS gfortran llvm) # array bounds and string length indexing module parameter array at runtime
 RUN(NAME parameter_40 LABELS gfortran llvm) # module parameter array indexed by a variable in a procedure passed an array by data
+RUN(NAME parameter_41 LABELS gfortran llvm) # named constant array as the subscript of a component array
 
 RUN(NAME fortuno_01 LABELS gfortran llvm llvm_wasm llvm_wasm_emcc)
 
