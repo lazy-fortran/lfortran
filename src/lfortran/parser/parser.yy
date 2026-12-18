@@ -14,8 +14,8 @@ see the documentation in that script for details and motivation.
 %param {LCompilers::LFortran::Parser &p}
 %locations
 %glr-parser
-%expect    189 // shift/reduce conflicts
-%expect-rr 189 // reduce/reduce conflicts
+%expect    192 // shift/reduce conflicts
+%expect-rr 215 // reduce/reduce conflicts
 
 // Uncomment this to get verbose error messages
 //%define parse.error verbose
@@ -388,12 +388,15 @@ void yyerror(YYLTYPE *yyloc, LCompilers::LFortran::Parser &p,
 %type <vec_ast> intrinsic_type_spec_list
 %type <ast> union_type_decl
 %type <n> enddo
+%type <n> end_team_stmt
 
 // Nonterminal tokens
 
 %type <ast> designator
+%type <ast> file_unit_expr
 %type <ast> signed_numeric_constant
 %type <ast> expr
+%type <ast> array_ctor_type_spec
 %type <ast> def_unary_operand
 %type <ast> cond_expr_tail
 %type <ast> cond_consequent
@@ -475,7 +478,6 @@ void yyerror(YYLTYPE *yyloc, LCompilers::LFortran::Parser &p,
 %type <vec_ast> var_modifiers
 %type <vec_ast> enum_var_modifiers
 %type <vec_ast> var_modifier_list
-%type <vec_ast> slash_init_list
 %type <ast> var_modifier
 %type <ast> statement
 %type <ast> statement1
@@ -583,10 +585,13 @@ void yyerror(YYLTYPE *yyloc, LCompilers::LFortran::Parser &p,
 %type <vec_ast> data_stmt_value_list
 %type <ast> data_stmt_repeat
 %type <ast> data_stmt_constant
+%type <ast> data_complex_part
 %type <ast> data_object
 %type <ast> integer_type_spec
 %type <vec_kind_arg> kind_arg_list
 %type <kind_arg> kind_arg2
+%type <vec_kind_arg> type_param_spec_list
+%type <kind_arg> type_param_spec_star
 %type <vec_ast> interface_body
 %type <ast> interface_item
 %type <interface_op_type> operator_type
@@ -604,6 +609,7 @@ void yyerror(YYLTYPE *yyloc, LCompilers::LFortran::Parser &p,
 %type <ast> implicit_none_spec
 %type <vec_ast> implicit_none_spec_star
 %type <ast> procedure_decl
+%type <vec_ast> final_procedure_stmt
 %type <vec_ast> access_spec_list
 %type <ast> access_spec
 %type <ast> proc_modifier
@@ -626,8 +632,8 @@ void yyerror(YYLTYPE *yyloc, LCompilers::LFortran::Parser &p,
 %left "==" "/=" "<" "<=" ">" ">="
 %left "//"
 %left "-" "+"
-%left "*" "/"
 %precedence UMINUS
+%left "*" "/"
 %right "**"
 
 %start units
@@ -663,6 +669,7 @@ script_unit
     | derived_type_decl
     | union_type_decl
     | enum_decl
+    | interface_decl
     | interactive_statement %dprec 7
     // expr sep outranks a statement, so a bare allocate(a) or open(u) would be
     // a call. Each statement below is the statement: allocate, deallocate and
@@ -934,7 +941,14 @@ derived_type_contains_opt
 
 procedure_list
     : procedure_list procedure_decl { $$ = $1; LIST_ADD($$, $2); }
+    | procedure_list final_procedure_stmt { $$ = LIST_EXTEND(p.m_a, $1, $2); }
     | procedure_decl { LIST_NEW($$); LIST_ADD($$, $1); }
+    | final_procedure_stmt { $$ = $1; }
+    ;
+
+final_procedure_stmt
+    : KW_FINAL "::" id_list sep {
+        $$ = FINAL_SUBROUTINE_NAMES($3, TRIVIA_AFTER($4, @$), @$); }
     ;
 
 procedure_decl
@@ -956,7 +970,6 @@ procedure_decl
             $$ = GENERIC_WRITE($2, $5, $8, TRIVIA_AFTER($9, @$), @$); }
     | KW_GENERIC access_spec_list KW_READ "(" id ")" "=>" id_list sep {
             $$ = GENERIC_READ($2, $5, $8, TRIVIA_AFTER($9, @$), @$); }
-    | KW_FINAL "::" id sep { $$ = FINAL_NAME($3, TRIVIA_AFTER($4, @$), @$); }
     | KW_PRIVATE sep { $$ = PRIVATE(Private, TRIVIA_AFTER($2, @$), @$); }
     ;
 
@@ -1429,12 +1442,16 @@ var_decl
         LLOC(@$, @4); $$ = VAR_DECL1b($2, $4, TRIVIA_AFTER($5, @$), @$); }
     | TK_LABEL var_type var_sym_decl_list sep {
         LLOC(@$, @3); $$ = VAR_DECL1c($2, $3, TRIVIA_AFTER($4, @$), @$); }
+    | TK_LABEL var_type "," var_sym_decl_list sep {
+        LLOC(@$, @4); $$ = fn_VAR_DECL1d(p.m_a, $2, $4, TRIVIA_AFTER($5, @$), @$, p.diag); }
     | var_type var_modifier_list "::" var_sym_decl_list sep {
         LLOC(@$, @4); $$ = VAR_DECL1a($1, $2, $4, TRIVIA_AFTER($5, @$), @$); }
     | var_type "::" var_sym_decl_list sep {
         LLOC(@$, @3); $$ = VAR_DECL1b($1, $3, TRIVIA_AFTER($4, @$), @$); }
     | var_type var_sym_decl_list sep {
         LLOC(@$, @2); $$ = VAR_DECL1c($1, $2, TRIVIA_AFTER($3, @$), @$); }
+    | var_type "," var_sym_decl_list sep {
+        LLOC(@$, @3); $$ = fn_VAR_DECL1d(p.m_a, $1, $3, TRIVIA_AFTER($4, @$), @$, p.diag); }
     | var_modifier sep {
         LLOC(@$, @1); $$ = VAR_DECL2($1, TRIVIA_AFTER($2, @$), @$); }
     | var_modifier var_sym_decl_list sep {
@@ -1554,11 +1571,6 @@ data_stmt_value_list
     | data_stmt_repeat "*" data_stmt_constant { LIST_NEW($$); REPEAT_LIST_ADD($$, $1, $3); }
     ;
 
-slash_init_list
-    : slash_init_list "," data_stmt_constant { $$ = $1; LIST_ADD($$, $3); }
-    | data_stmt_constant { LIST_NEW($$); LIST_ADD($$, $1); }
-    ;
-
 data_stmt_repeat
     : designator { $$ = $1; }
     | TK_INTEGER { $$ = INTEGER($1, @$); }
@@ -1572,6 +1584,14 @@ signed_numeric_constant
     | "+" signed_numeric_constant %prec UMINUS { $$ = UNARY_PLUS ($2, @$); }
     ;
 
+// F2023 R719/R720: real-part and imag-part are a signed numeric literal or a
+// named constant (a name), not a general expression. A sign on a name, as in
+// (-a, 0.0), is not a complex literal.
+data_complex_part
+    : signed_numeric_constant { $$ = $1; }
+    | id { $$ = $1; }
+    ;
+
 data_stmt_constant
     : designator { $$ = $1; }
     | signed_numeric_constant { $$ = $1; }
@@ -1579,13 +1599,34 @@ data_stmt_constant
     | TK_BOZ_CONSTANT { $$ = BOZ($1, @$); }
     | ".true."  { $$ = TRUE($1, @$); }
     | ".false." { $$ = FALSE($1, @$); }
-    | "(" signed_numeric_constant "," signed_numeric_constant ")" { $$ = COMPLEX($2, $4, @$); }
+    | "(" data_complex_part "," data_complex_part ")" { $$ = COMPLEX($2, $4, @$); }
 
     ;
 
 kind_arg_list
     : kind_arg_list "," kind_arg2 { $$ = $1; LIST_ADD($$, *$3); }
     | kind_arg2 { LIST_NEW($$); LIST_ADD($$, *$1); }
+    ;
+
+// A type parameter list with a `*`, `n=*` or `n=:` value, as in
+// `allocate(t(4, n=*) :: x)`. Its values before the first such value are
+// parsed as the arguments of a function reference, which `t(4` also begins,
+// so that the grammar does not need to decide between the two before it sees
+// a value that only a type parameter list can have. A type parameter list
+// without such a value is parsed as a function reference.
+type_param_spec_list
+    : type_param_spec_star { LIST_NEW($$); LIST_ADD($$, *$1); }
+    | fnarray_arg_list_opt "," type_param_spec_star {
+            $$ = fnargs_to_kind_items(p.m_a, $1, p.diag); LIST_ADD($$, *$3); }
+    | type_param_spec_list "," fnarray_arg {
+            $$ = $1; LIST_ADD($$, fnarg_to_kind_item(*$3, p.diag)); }
+    | type_param_spec_list "," type_param_spec_star { $$ = $1; LIST_ADD($$, *$3); }
+    ;
+
+type_param_spec_star
+    : "*" { $$ = KIND_ARG1S(@$); }
+    | id "=" "*" { $$ = KIND_ARG2S($1, @$); }
+    | id "=" ":" { $$ = KIND_ARG2C($1, @$); }
     ;
 
 kind_arg2
@@ -1748,10 +1789,10 @@ var_sym_decl
             $$ = VAR_SYM_DIM_CODIM($1, $3.p, $3.n, $6.p, $6.n, None, @$); }
     | id "(" array_comp_decl_list ")" "[" coarray_comp_decl_list "]" "=" expr {
             $$ = VAR_SYM_DIM_CODIM_INIT($1, $3.p, $3.n, $6.p, $6.n, $9, Equal, @$); }
-    | id "/" slash_init_list "/" {
+    | id "/" data_stmt_value_list "/" {
             $$ = VAR_SYM_DIM_INIT($1, nullptr, 0,
                  SLASH_INIT_EXPR($3, @$), SlashInit, @$); }
-    | id "(" array_comp_decl_list ")" "/" slash_init_list "/" %dprec 1 {
+    | id "(" array_comp_decl_list ")" "/" data_stmt_value_list "/" %dprec 1 {
             $$ = VAR_SYM_DIM_INIT($1, $3.p, $3.n,
                  SLASH_INIT_EXPR($6, @$), SlashInit, @$); }
     | decl_spec %dprec 2 { $$ = VAR_SYM_SPEC($1, None, @$); }
@@ -1805,12 +1846,12 @@ statements
     ;
 
 sep
-    : sep sep_one { $$ = $1; LIST_ADD($$, $2); }
-    | sep_one { LIST_NEW($$); LIST_ADD($$, $1); }
+    : sep sep_one { $$ = sep_add(p.m_a, $1, @1, $2, @2); }
+    | sep_one { $$ = sep_new(p.m_a, $1); }
     ;
 
 sep_one
-    : TK_NEWLINE { $$ = NEWLINE(@$); }
+    : TK_NEWLINE { $$ = nullptr; }
     | TK_COMMENT { $$ = COMMENT($1, @$); }
     | TK_EOLCOMMENT { $$ = EOLCOMMENT($1, @$); }
     | ";" { $$ = SEMICOLON(@$); }
@@ -1977,6 +2018,9 @@ block_statement
 allocate_statement
     : KW_ALLOCATE "(" fnarray_arg_list_opt ")" {
             $$ = ALLOCATE_STMT($3, @$); }
+    | KW_ALLOCATE "(" id "(" type_param_spec_list ")" "::" fnarray_arg_list_opt ")" {
+            $$ = ALLOCATE_STMT_TYPE_SPEC(
+                ATTR_TYPE_NAME_KIND(Type, $3, $5, SPAN(@3, @6)), $8, @$); }
     ;
 
 deallocate_statement
@@ -2067,34 +2111,54 @@ inquire_statement
     | KW_INQUIRE "(" write_arg_list ")" { $$ = INQUIRE0($3, @$); }
     ;
 
+// Scalar integer expression for short-form REWIND, BACKSPACE, ENDFILE, and
+// FLUSH without parentheses (Fortran R1224/R1225/R1226/R1228). Excludes a
+// leading "(" (handled by the parenthesized specifier-list form) and leading
+// unary "+"/"-" (which would conflict with `expr` in `script_unit` when a
+// variable is named `rewind`, `backspace`, `endfile`, or `flush`). Mirrors
+// all binary operators of `expr` so Bison preserves Fortran operator
+// precedence identically to `expr`.
+file_unit_expr
+    : designator { $$ = $1; }
+    | TK_INTEGER { $$ = INTEGER($1, @$); }
+    | file_unit_expr "+" expr { $$ = ADD($1, $3, @$); }
+    | file_unit_expr "-" expr { $$ = SUB($1, $3, @$); }
+    | file_unit_expr "*" expr { $$ = MUL($1, $3, @$); }
+    | file_unit_expr "/" expr { $$ = DIV($1, $3, @$); }
+    | file_unit_expr "**" expr { $$ = POW($1, $3, @$); }
+    | file_unit_expr "//" expr { $$ = STRCONCAT($1, $3, @$); }
+    | file_unit_expr "==" expr { $$ = EQ($1, $3, @$); }
+    | file_unit_expr "/=" expr { $$ = NE($1, $3, @$); }
+    | file_unit_expr "<" expr { $$ = LT($1, $3, @$); }
+    | file_unit_expr "<=" expr { $$ = LE($1, $3, @$); }
+    | file_unit_expr ">" expr { $$ = GT($1, $3, @$); }
+    | file_unit_expr ">=" expr { $$ = GE($1, $3, @$); }
+    | file_unit_expr ".and." expr { $$ = AND($1, $3, @$); }
+    | file_unit_expr ".or." expr { $$ = OR($1, $3, @$); }
+    | file_unit_expr ".xor." expr { $$ = XOR($1, $3, @$); }
+    | file_unit_expr ".eqv." expr { $$ = EQV($1, $3, @$); }
+    | file_unit_expr ".neqv." expr { $$ = NEQV($1, $3, @$); }
+    | file_unit_expr TK_DEF_OP expr { $$ = DEFOP($1, $2, $3, @$); }
+    ;
+
 rewind_statement
     : KW_REWIND "(" write_arg_list ")" { $$ = REWIND($3, @$); }
-    | KW_REWIND id { $$ = REWIND2($2, @$); }
-    | KW_REWIND TK_INTEGER { $$ = REWIND2(INTEGER($2, @$), @$); }
-    | KW_REWIND id "(" fnarray_arg_list_opt ")" {
-            $$ =  REWIND2(FUNCCALLORARRAY($2, $4, @$), @$); }
+    | KW_REWIND file_unit_expr { $$ = REWIND2($2, @$); }
     ;
 
 backspace_statement
     : KW_BACKSPACE "(" write_arg_list ")" { $$ = BACKSPACE($3, @$); }
-    | KW_BACKSPACE id { $$ = BACKSPACE2($2, @$); }
-    | KW_BACKSPACE TK_INTEGER { $$ = BACKSPACE2(INTEGER($2, @$), @$); }
-    | KW_BACKSPACE id "(" fnarray_arg_list_opt ")" {
-            $$ =  BACKSPACE2(FUNCCALLORARRAY($2, $4, @$), @$); }
+    | KW_BACKSPACE file_unit_expr { $$ = BACKSPACE2($2, @$); }
     ;
 
 flush_statement
     : KW_FLUSH "(" write_arg_list ")" { $$ = FLUSH($3, @$); }
-    | KW_FLUSH id { $$ = FLUSH2($2, @$); }
-    | KW_FLUSH TK_INTEGER { $$ = FLUSH2(INTEGER($2, @$), @$); }
-    | KW_FLUSH id "(" fnarray_arg_list_opt ")" {
-            $$ =  FLUSH2(FUNCCALLORARRAY($2, $4, @$), @$); }
+    | KW_FLUSH file_unit_expr { $$ = FLUSH2($2, @$); }
     ;
 
 endfile_statement
     : end_file "(" write_arg_list ")" { $$ = ENDFILE($3, @$); }
-    | end_file id { $$ = ENDFILE2($2, @$); }
-    | end_file TK_INTEGER { $$ = ENDFILE2(INTEGER($2, @$), @$); }
+    | end_file file_unit_expr { $$ = ENDFILE2($2, @$); }
     ;
 
 end_file
@@ -2252,6 +2316,9 @@ select_type_body_statement
                 TRIVIA_AFTER($9, @$), $10, @$); }
     | KW_TYPE KW_IS "(" var_type ")" sep statements { $$ = TYPE_STMTVAR($4, TRIVIA_AFTER($6, @$), $7, @$); }
     | KW_CLASS KW_IS "(" id ")" sep statements { $$ = CLASS_STMT($4, TRIVIA_AFTER($6, @$), $7, @$); }
+    | KW_CLASS KW_IS "(" id "(" kind_arg_list ")" ")" sep statements {
+            $$ = TYPE_STMTVAR(ATTR_TYPE_NAME_KIND(Class, $4, $6, SPAN(@4, @7)),
+                TRIVIA_AFTER($9, @$), $10, @$); }
     | KW_CLASS KW_DEFAULT sep statements { $$ = CLASS_DEFAULT(TRIVIA_AFTER($3, @$), $4, @$); }
     ;
 
@@ -2269,6 +2336,12 @@ do_statement
             $$ = DO2($3, $5, $7, TRIVIA_AFTER($8, @$), $9, $10, @$); }
     | KW_DO comma_opt id "=" expr "," expr "," expr sep statements enddo {
             $$ = DO3($3, $5, $7, $9, TRIVIA_AFTER($10, @$), $11, $12, @$); }
+    | KW_DO comma_opt id ":=" expr "," expr sep statements enddo {
+            $$ = inferred_do_loop(p.m_a, @$, $3, $5, $7, nullptr,
+                TRIVIA_AFTER($8, @$), $9, $10); }
+    | KW_DO comma_opt id ":=" expr "," expr "," expr sep statements enddo {
+            $$ = inferred_do_loop(p.m_a, @$, $3, $5, $7, $9,
+                TRIVIA_AFTER($10, @$), $11, $12); }
     | KW_DO TK_INTEGER comma_opt id "=" expr "," expr sep statements enddo {
             $$ = DO2_LABEL(INTEGER3($2), $4, $6, $8, TRIVIA_AFTER($9, @$), $10, $11, @$); }
     | KW_DO TK_INTEGER comma_opt id "=" expr "," expr "," expr sep statements enddo {
@@ -2343,8 +2416,8 @@ data_statement
     ;
 
 form_team_statement
-    : form_team "(" expr "," id ")" { $$ = FORMTEAM1($3, $5, @$); }
-    | form_team "(" expr "," id sync_stat_list ")" {
+    : form_team "(" expr "," expr ")" { $$ = FORMTEAM1($3, $5, @$); }
+    | form_team "(" expr "," expr sync_stat_list ")" {
             $$ = FORMTEAM2($3, $5, $6, @$); }
     ;
 
@@ -2529,17 +2602,33 @@ critical_statement
 
 change_team_statement
     : change_team "(" expr coarray_association_list ")"
-        sep statements end_team {
-            $$ = CHANGETEAM1($3, $4, TRIVIA_AFTER($6, @$), $7, @$); }
+        sep statements end_team_stmt {
+            Vec<ast_t*> stmts = $7;
+            append_labeled_end(p.m_a, stmts, $8, @8);
+            $$ = CHANGETEAM1($3, $4, TRIVIA_AFTER($6, @$), stmts, @$); }
     | change_team "(" expr coarray_association_list ")"
-        sep statements end_team "(" sync_stat_list ")" {
-            $$ = CHANGETEAM2($3, $4, TRIVIA_AFTER($6, @$), $7, $10, @$); }
+        sep statements end_team_stmt "(" sync_stat_list ")" {
+            Vec<ast_t*> stmts = $7;
+            append_labeled_end(p.m_a, stmts, $8, @8);
+            $$ = CHANGETEAM2($3, $4, TRIVIA_AFTER($6, @$), stmts, $10, @$); }
     | change_team "(" expr coarray_association_list sync_stat_list ")"
-        sep statements end_team {
-            $$ = CHANGETEAM3($3, $4, $5, TRIVIA_AFTER($7, @$), $8, @$); }
+        sep statements end_team_stmt {
+            Vec<ast_t*> stmts = $8;
+            append_labeled_end(p.m_a, stmts, $9, @9);
+            $$ = CHANGETEAM3($3, $4, $5, TRIVIA_AFTER($7, @$), stmts, @$); }
     | change_team "(" expr coarray_association_list sync_stat_list ")"
-        sep statements end_team "(" sync_stat_list ")" {
-            $$ = CHANGETEAM4($3, $4, $5, TRIVIA_AFTER($7, @$), $8, $11, @$); }
+        sep statements end_team_stmt "(" sync_stat_list ")" {
+            Vec<ast_t*> stmts = $8;
+            append_labeled_end(p.m_a, stmts, $9, @9);
+            $$ = CHANGETEAM4($3, $4, $5, TRIVIA_AFTER($7, @$), stmts, $11, @$); }
+    ;
+
+// A label on the END TEAM statement makes it a branch target inside the
+// construct: it becomes a labeled CONTINUE at the end of the body, so a
+// branch to it still executes END TEAM.
+end_team_stmt
+    : end_team { $$ = 0; }
+    | TK_LABEL end_team { $$ = $1; }
     ;
 
 coarray_association_list
@@ -2612,12 +2701,33 @@ def_unary_operand
     | "[" id "::" expr_list_opt rbracket { $$ = ARRAY_IN3($2, $4, @$); }
     ;
 
+// The type-spec of an array constructor, as an ArrayInitializer without
+// values. `integer(ip)` and `t(4)` are both a var_type and an id with
+// arguments; the GLR parses of the two merge here by %dprec, before `::`,
+// instead of running in parallel over all the values of the constructor,
+// which exhausts the parser for long constructors.
+array_ctor_type_spec
+    : var_type %dprec 2 {
+            Vec<ast_t*> none; none.reserve(p.m_a, 0);
+            $$ = ARRAY_IN2($1, none, @$); }
+    | id %dprec 1 {
+            Vec<ast_t*> none; none.reserve(p.m_a, 0);
+            $$ = ARRAY_IN3($1, none, @$); }
+    | id "(" fnarray_arg_list_opt ")" %dprec 1 {
+            Vec<kind_item_t> kind = fnargs_to_kind_items(p.m_a, $3, p.diag);
+            Vec<ast_t*> none; none.reserve(p.m_a, 0);
+            $$ = ARRAY_IN4($1, ATTR_TYPE_NAME_KIND(Type, $1, kind, SPAN(@1, @4)),
+                none, @$); }
+    ;
+
 expr
 // ### primary
     : designator { $$ = $1; }
     | "[" expr_list_opt rbracket { $$ = ARRAY_IN1($2, @$); }
-    | "[" var_type "::" expr_list_opt rbracket %dprec 2 { $$ = ARRAY_IN2($2, $4, @$); }
-    | "[" id "::" expr_list_opt rbracket %dprec 1 { $$ = ARRAY_IN3($2, $4, @$); }
+    | "[" array_ctor_type_spec "::" expr_list_opt rbracket {
+            ArrayInitializer_t *spec = down_cast2<ArrayInitializer_t>($2);
+            $$ = make_ArrayInitializer_t(p.m_a, @$, spec->m_vartype,
+                spec->m_classtype, EXPRS($4), $4.size()); }
     | TK_INTEGER { $$ = INTEGER($1, @$); }
     | TK_REAL { $$ = REAL($1, @$); }
     | TK_STRING { $$ = STRING($1, @$); }
@@ -2639,6 +2749,18 @@ expr
             $$ = IMPLIED_DO_LOOP5($2, $4, $6, $8, $10, $12, @$); }
     | "(" expr "," expr "," expr_list "," id "=" expr "," expr "," expr ")" {
             $$ = IMPLIED_DO_LOOP6($2, $4, $6, $8, $10, $12, $14, @$); }
+    | "(" expr "," id ":=" expr "," expr ")" {
+            $$ = implied_do1(p.m_a, @$, $2, $4, $6, $8, nullptr, true); }
+    | "(" expr "," expr "," id ":=" expr "," expr ")" {
+            $$ = implied_do2(p.m_a, @$, $2, $4, $6, $8, $10, nullptr, true); }
+    | "(" expr "," expr "," expr_list "," id ":=" expr "," expr ")" {
+            $$ = implied_do3(p.m_a, @$, $2, $4, $6, $8, $10, $12, nullptr, true); }
+    | "(" expr "," id ":=" expr "," expr "," expr ")" {
+            $$ = implied_do1(p.m_a, @$, $2, $4, $6, $8, $10, true); }
+    | "(" expr "," expr "," id ":=" expr "," expr "," expr ")" {
+            $$ = implied_do2(p.m_a, @$, $2, $4, $6, $8, $10, $12, true); }
+    | "(" expr "," expr "," expr_list "," id ":=" expr "," expr "," expr ")" {
+            $$ = implied_do3(p.m_a, @$, $2, $4, $6, $8, $10, $12, $14, true); }
 
 // ### level-1
     | TK_DEF_OP def_unary_operand { $$ = UNARY_DEFOP($1, $2, @$); }

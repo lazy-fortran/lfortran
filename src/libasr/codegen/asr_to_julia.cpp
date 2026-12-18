@@ -650,6 +650,9 @@ public:
 
     void visit_Function(const ASR::Function_t& x)
     {
+        if (ASRUtils::is_abstract_interface(x)) {
+            return;
+        }
         if (std::string(x.m_name) == "size" && intrinsic_module) {
             // Intrinsic function `size`
             SymbolInfo s;
@@ -1937,6 +1940,8 @@ public:
             SET_INTRINSIC_NAME(Exp, "exp");
             SET_INTRINSIC_NAME(Exp2, "exp2");
             SET_INTRINSIC_NAME(Expm1, "expm1");
+            SET_INTRINSIC_NAME(Log, "log");
+            SET_INTRINSIC_NAME(Log10, "log10");
             SET_INTRINSIC_NAME(Trunc, "trunc");
             SET_INTRINSIC_NAME(Fix, "fix");
             SET_INTRINSIC_NAME(StringContainsSet, "verify");

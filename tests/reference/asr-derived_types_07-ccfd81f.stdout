@@ -180,8 +180,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             logger_type:
@@ -313,6 +313,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     derived_types_07_stdlib_logger

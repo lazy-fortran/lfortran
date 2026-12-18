@@ -32,7 +32,7 @@ class ArrayVarCollector: public ASR::BaseWalkVisitor<ArrayVarCollector> {
     ArrayVarCollector(Allocator& al_, Vec<ASR::expr_t*>& vars_): al(al_), vars(vars_) {}
 
     void visit_Var(const ASR::Var_t& x) {
-        if( ASRUtils::is_array(ASRUtils::symbol_type(x.m_v)) ) {
+        if( ASRUtils::is_array(ASRUtils::expr_type(&x.base)) ) {
             vars.push_back(al, const_cast<ASR::expr_t*>(&(x.base)));
         }
     }
@@ -164,6 +164,8 @@ public:
     //   a(:, j): it is known to be contiguous at compile time, so no
     //   run-time contiguity check is needed.
     std::set<ASR::symbol_t*> vars_from_uncopied_sections;
+    std::set<ASR::symbol_t*> known_contiguous_vars;
+    std::map<ASR::symbol_t*, std::set<ASR::symbol_t*>> flag_proven_contiguous;
 
     // See SelectRankBlockCollector.
     std::map<SymbolTable*, std::pair<ASR::symbol_t*, int64_t>> select_rank_blocks;
@@ -250,7 +252,8 @@ public:
         // array or from a contiguous section of a fixed-size array.
         if ( ASR::is_a<ASR::Var_t>(*inner) ) {
             ASR::symbol_t* sym = ASR::down_cast<ASR::Var_t>(inner)->m_v;
-            if ( vars_from_uncopied_sections.count(sym) ) {
+            if ( vars_from_uncopied_sections.count(sym) ||
+                 known_contiguous_vars.count(sym) ) {
                 return false;
             }
         }
@@ -354,6 +357,34 @@ public:
         }
     }
 
+    void visit_Assignment(const ASR::Assignment_t& x) {
+        if (ASR::is_a<ASR::Var_t>(*x.m_target)) {
+            ASR::symbol_t* sym = ASR::down_cast<ASR::Var_t>(x.m_target)->m_v;
+            if (ASR::is_a<ASR::LogicalConstant_t>(*x.m_value) &&
+                    ASR::down_cast<ASR::LogicalConstant_t>(x.m_value)->m_value) {
+                flag_proven_contiguous[sym].clear();
+            } else if (!ASR::is_a<ASR::ArrayIsContiguous_t>(*x.m_value)) {
+                flag_proven_contiguous.erase(sym);
+            }
+        }
+        ASR::CallReplacerOnExpressionsVisitor<CallVisitor>::visit_Assignment(x);
+    }
+
+    static bool test_implies_flag(ASR::expr_t* test, ASR::symbol_t* flag_sym) {
+        if (!test) return false;
+        if (ASR::is_a<ASR::Var_t>(*test)) {
+            return ASR::down_cast<ASR::Var_t>(test)->m_v == flag_sym;
+        }
+        if (ASR::is_a<ASR::LogicalBinOp_t>(*test)) {
+            ASR::LogicalBinOp_t* bin = ASR::down_cast<ASR::LogicalBinOp_t>(test);
+            if (bin->m_op == ASR::logicalbinopType::And) {
+                return test_implies_flag(bin->m_left, flag_sym) ||
+                       test_implies_flag(bin->m_right, flag_sym);
+            }
+        }
+        return false;
+    }
+
     void visit_If(const ASR::If_t& x) {
         ASR::If_t& xx = const_cast<ASR::If_t&>(x);
         if ( is_current_body_set == 0 ) {
@@ -366,7 +397,46 @@ public:
             xx.m_test = assign_to_temporary(xx.m_test, *current_body, "__lcompilers_if_test");
             append_stmts(*current_body, after);
         }
+        // Track `if (flag [and ...]) flag = is_contiguous(v)` accumulation.
+        if (xx.n_body == 1 && xx.n_orelse == 0 &&
+                ASR::is_a<ASR::Assignment_t>(*xx.m_body[0])) {
+            ASR::Assignment_t* asgn = ASR::down_cast<ASR::Assignment_t>(xx.m_body[0]);
+            if (ASR::is_a<ASR::Var_t>(*asgn->m_target) &&
+                    ASR::is_a<ASR::ArrayIsContiguous_t>(*asgn->m_value)) {
+                ASR::symbol_t* flag_sym = ASR::down_cast<ASR::Var_t>(asgn->m_target)->m_v;
+                ASR::ArrayIsContiguous_t* aic = ASR::down_cast<ASR::ArrayIsContiguous_t>(asgn->m_value);
+                if (flag_proven_contiguous.count(flag_sym) &&
+                        test_implies_flag(xx.m_test, flag_sym) &&
+                        ASR::is_a<ASR::Var_t>(*aic->m_array)) {
+                    flag_proven_contiguous[flag_sym].insert(
+                        ASR::down_cast<ASR::Var_t>(aic->m_array)->m_v);
+                }
+            }
+        }
+        std::vector<ASR::symbol_t*> added_contig;
+        if (xx.m_test && ASR::is_a<ASR::ArrayIsContiguous_t>(*xx.m_test)) {
+            ASR::ArrayIsContiguous_t* aic = ASR::down_cast<ASR::ArrayIsContiguous_t>(xx.m_test);
+            if (ASR::is_a<ASR::Var_t>(*aic->m_array)) {
+                ASR::symbol_t* vsym = ASR::down_cast<ASR::Var_t>(aic->m_array)->m_v;
+                if (known_contiguous_vars.insert(vsym).second) {
+                    added_contig.push_back(vsym);
+                }
+            }
+        } else if (xx.m_test && ASR::is_a<ASR::Var_t>(*xx.m_test)) {
+            ASR::symbol_t* flag_sym = ASR::down_cast<ASR::Var_t>(xx.m_test)->m_v;
+            auto it = flag_proven_contiguous.find(flag_sym);
+            if (it != flag_proven_contiguous.end()) {
+                for (ASR::symbol_t* vsym : it->second) {
+                    if (known_contiguous_vars.insert(vsym).second) {
+                        added_contig.push_back(vsym);
+                    }
+                }
+            }
+        }
         transform_stmts(xx.m_body, xx.n_body);
+        for (ASR::symbol_t* vsym : added_contig) {
+            known_contiguous_vars.erase(vsym);
+        }
         transform_stmts(xx.m_orelse, xx.n_orelse);
     }
 
@@ -503,6 +573,16 @@ public:
         }
     }
 
+    // Whether `expr` is an optional variable: an optional dummy of a
+    // bind(c) procedure, the only dummy still optional here, which may be
+    // absent.
+    static bool is_optional_variable(ASR::expr_t* expr) {
+        return ASR::is_a<ASR::Var_t>(*expr) &&
+            ASR::is_a<ASR::Variable_t>(*ASRUtils::symbol_get_past_external(
+                ASR::down_cast<ASR::Var_t>(expr)->m_v)) &&
+            ASRUtils::EXPR2VAR(expr)->m_presence == ASR::presenceType::Optional;
+    }
+
     ASR::expr_t* create_temporary_variable_for_array(Allocator& al,
         ASR::expr_t* value, SymbolTable* scope, std::string name_hint,
         bool is_pointer_required=false) {
@@ -564,6 +644,9 @@ public:
         /*
             Handle character type with assumed length OR functioncall (to avoid duplicate calls).
             `character(*), intent(in) :: inp_char_arr(:)` --TempType--> `character(len(inp_char_arr)), intent(in) :: tmp(:)`
+            The length of an optional dummy, which may be absent, is not
+            evaluated in the declaration: a pointer temporary for it has
+            deferred length, set when it is allocated or associated.
         */
         if(ASRUtils::is_character(*value_type)){
             if(ASRUtils::get_string_type(value_type)->m_len_kind == ASR::AssumedLength || 
@@ -572,7 +655,11 @@ public:
                 )
             ){
                 ASRUtils::ASRBuilder b(al, value->base.loc);
-                value_type = b.String(b.StringLen(value), ASR::ExpressionLength);             
+                if (is_pointer_required && is_optional_variable(value)) {
+                    value_type = b.String(nullptr, ASR::DeferredLength);
+                } else {
+                    value_type = b.String(b.StringLen(value), ASR::ExpressionLength);
+                }
             }
         }
         bool is_fixed_sized_array = ASRUtils::is_fixed_size_array(value_type);
@@ -971,8 +1058,9 @@ public:
                         if (dim_arg && (ASRUtils::expr_value(dim_arg) != nullptr)) {
                             // Compile time value of `dim`
                             ASRUtils::ASRBuilder b(al, intrinsic_array_function->base.base.loc);
-                            ASR::IntegerConstant_t* dim_val = ASR::down_cast<ASR::IntegerConstant_t>(dim_arg);
-                            size_t dim_index = dim_val->m_n;
+                            int64_t dim_val_i64 = 0;
+                            ASRUtils::extract_int64_from_constant(ASRUtils::expr_value(dim_arg), dim_val_i64);
+                            size_t dim_index = static_cast<size_t>(dim_val_i64);
                             ASR::expr_t* ncopies = intrinsic_array_function->m_args[2];
                             int ncopies_inserted = 0;
                             for (size_t i = 0; i < n_dims; i++) {
@@ -1032,8 +1120,8 @@ public:
             }
             case ASR::exprType::ArrayReshape: {
                 ASR::ArrayReshape_t* array_reshape_t = ASR::down_cast<ASR::ArrayReshape_t>(value);
-                size_t n_dims = ASRUtils::get_fixed_size_of_array(
-                    ASRUtils::expr_type(array_reshape_t->m_shape));
+                size_t n_dims = ASRUtils::extract_n_dims_from_ttype(
+                    array_reshape_t->m_type);
                 allocate_dims.reserve(al, n_dims);
                 ASRUtils::ASRBuilder b(al, array_reshape_t->base.base.loc);
                 for( size_t i = 0; i < n_dims; i++ ) {
@@ -1218,8 +1306,7 @@ public:
                         do_loop_variables.push_back(b.Variable(current_scope, var_name, loop_var_type, ASR::intentType::Local));
                     }
                     int integer_kind = pass_options.descriptor_index_64 ? 8 : 4;
-                    current_body->push_back(al,
-                        b.If(not_is_contiguous, {
+                    ASR::stmt_t* copy_in = b.If(not_is_contiguous, {
                             ASRUtils::STMT(ASR::make_ExplicitDeallocate_t(al,
                                 array_var_temporary->base.loc, dealloc_args.p, dealloc_args.size(), nullptr, nullptr)),
                             ASRUtils::STMT(ASR::make_Allocate_t(al,
@@ -1229,10 +1316,10 @@ public:
                         }, {
                             ASRUtils::STMT(ASR::make_Associate_t(
                                 al, loc, array_var_temporary, array_view, ASR::pointer_bounds_formType::NoPointerBounds))
-                        })
-                    );
+                        });
+                    std::vector<ASR::stmt_t*> copy_out;
                     if ( is_arg_intent_out.size() > 0 && is_arg_intent_out[i] ) {
-                        body_after_curr_stmt->push_back(al, b.If(not_is_contiguous, {
+                        copy_out.push_back(b.If(not_is_contiguous, {
                             create_do_loop(al, loc, do_loop_variables, array_view, array_var_temporary, array_rank, integer_kind)
                         }, {}));
                     }
@@ -1242,11 +1329,30 @@ public:
                     // that belongs to the source array (was aliased via Associate).
                     // In the non-contiguous case, deallocate the heap-allocated temporary
                     // that was used for copy-in (and copy-out).
-                    body_after_curr_stmt->push_back(al, b.If(is_contiguous, {
+                    copy_out.push_back(b.If(is_contiguous, {
                         ASRUtils::STMT(ASR::make_Nullify_t(al, loc, dealloc_args.p, dealloc_args.size()))
                     }, {
                         ASRUtils::STMT(ASR::make_ExplicitDeallocate_t(al, loc, dealloc_args.p, dealloc_args.size(), nullptr, nullptr))
                     }));
+                    // An absent optional actual is passed as the
+                    // disassociated temporary, which makes the dummy absent
+                    // too (F2018 15.5.2.12), and nothing is copied.
+                    if ( is_optional_variable(arg_expr_past_cast) ) {
+                        Vec<ASR::expr_t*> present_args; present_args.reserve(al, 1);
+                        present_args.push_back(al, arg_expr_past_cast);
+                        ASR::expr_t* is_present = ASRUtils::EXPR(ASR::make_IntrinsicElementalFunction_t(
+                            al, loc, static_cast<int64_t>(ASRUtils::IntrinsicElementalFunctions::Present),
+                            present_args.p, present_args.n, 0,
+                            ASRUtils::TYPE(ASR::make_Logical_t(al, loc, 4)), nullptr));
+                        copy_in = b.If(is_present, {copy_in}, {
+                            ASRUtils::STMT(ASR::make_Nullify_t(al, loc, dealloc_args.p, dealloc_args.size()))
+                        });
+                        copy_out = {b.If(is_present, copy_out, {})};
+                    }
+                    current_body->push_back(al, copy_in);
+                    for ( ASR::stmt_t* stmt: copy_out ) {
+                        body_after_curr_stmt->push_back(al, stmt);
+                    }
                 } else {
                     x_m_args_vec.push_back(al, x_m_args[i]);
                 }
@@ -1381,6 +1487,8 @@ public:
 
     void visit_Function(const ASR::Function_t& x) {
         vars_from_uncopied_sections.clear();
+        known_contiguous_vars.clear();
+        flag_proven_contiguous.clear();
         ASR::CallReplacerOnExpressionsVisitor<CallVisitor>::visit_Function(x);
     }
 

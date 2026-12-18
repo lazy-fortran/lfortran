@@ -44,6 +44,7 @@
 #include <libasr/codegen/asr_to_c.h>
 #include <libasr/codegen/asr_to_wasm.h>
 #include <libasr/codegen/asr_to_julia.h>
+#include <libasr/codegen/asr_to_lean.h>
 #include <libasr/codegen/asr_to_cuda.h>
 #include <libasr/codegen/asr_to_metal.h>
 #include <libasr/codegen/asr_to_fortran.h>
@@ -52,6 +53,7 @@
 #include <libasr/exception.h>
 #include <libasr/stacktrace.h>
 #include <libasr/runtime/lfortran_stdin.h>
+#include <libasr/runtime/lfortran_interrupt.h>
 #include <lfortran/ast.h>
 #include <libasr/asr.h>
 #include <libasr/asr_utils.h>
@@ -91,6 +93,10 @@ namespace LCompilers {
 extern "C" void *_lfortran_set_display_hooks(
     void (*display_data)(void *context, const char *mime_type, const char *data),
     void (*clear_output)(void *context),
+    void *context);
+// Likewise, the source of the line that a runtime error quotes.
+extern "C" void _lfortran_set_source_provider(
+    const char *(*provider)(void *context, const char *filename, size_t *length),
     void *context);
 
 namespace {
@@ -354,11 +360,32 @@ static void clear_output_hook(void *context) {
     run_hook(c, [&]() { if (c.io.clear_output) c.io.clear_output(); });
 }
 
+// The text of a cell, which a runtime error quotes (`context` is the
+// session's cell_files).
+static const char *cell_source(void *context, const char *filename,
+        size_t *length) {
+    const auto &files = *static_cast<
+        const std::vector<LCompilers::LocationManager::FileLocations> *>(context);
+    for (const auto &file : files) {
+        if (file.in_filename == filename) {
+            *length = file.source.size();
+            return file.source.data();
+        }
+    }
+    return nullptr;
+}
+
 static int read_input(void *context, const char **record, size_t *length) {
     InputContext &c = *static_cast<InputContext *>(context);
     try {
         c.record.clear();
         int status = c.io.input(c.record);
+#if defined(HAVE_LFORTRAN_LLVM) && !defined(__EMSCRIPTEN__)
+        // An interrupt ends the wait for input. The READ holds no runtime
+        // state across this wait (items already read stay assigned), so
+        // stop the cell here rather than fail the READ.
+        _lfortran_stop_if_interrupted();
+#endif
         *record = c.record.data();
         *length = c.record.size();
         return status;
@@ -371,6 +398,58 @@ static int read_input(void *context, const char **record, size_t *length) {
 }
 
 namespace LCompilers {
+
+#ifdef HAVE_LFORTRAN_LLVM
+namespace {
+// Thrown on the cell's thread when an interrupt stopped its JIT code. It is
+// thrown only after run_interruptible() has returned, so it never unwinds
+// through JIT or runtime frames, and execute_cell() catches it.
+struct CellInterrupted {};
+// Likewise, when a runtime error stopped it.
+struct CellFailed {};
+
+// Calls the function `name` of the JIT with `args`. If `interruptible`, an
+// interrupt or a runtime error abandons the call and returns here; else a
+// runtime error ends the process.
+#ifdef __EMSCRIPTEN__
+template <typename T, typename... Args>
+T run_cell_code(WasmLFortranExecutor &e, bool /*interruptible*/,
+        const std::string &name, Args... args) {
+    return e.template execfn<T>(name, args...);
+}
+#else
+// Calls `call()`, which an interrupt or a runtime error may abandon.
+template <typename Call>
+void run_trapped(Call &call) {
+    switch (LLVMEvaluator::run_interruptible([](void *c) {
+            (*static_cast<Call *>(c))(); }, &call)) {
+        case LLVMEvaluator::CallStatus::completed: return;
+        case LLVMEvaluator::CallStatus::interrupted: throw CellInterrupted();
+        case LLVMEvaluator::CallStatus::failed: throw CellFailed();
+    }
+}
+
+template <typename T, typename... Args>
+T run_cell_code(LLVMEvaluator &e, bool interruptible, const std::string &name,
+        Args... args) {
+    // Look it up first: that compiles, which an interrupt must not stop.
+    T (*f)(Args...) = reinterpret_cast<T (*)(Args...)>(
+        e.get_symbol_address(name));
+    if (!interruptible) return f(args...);
+    // An abandoned call leaves `call`'s frame, which must not own anything.
+    if constexpr (std::is_void<T>::value) {
+        auto call = [&]() { f(args...); };
+        run_trapped(call);
+    } else {
+        T result{};
+        auto call = [&]() { result = f(args...); };
+        run_trapped(call);
+        return result;
+    }
+}
+#endif
+}
+#endif
 
 class StringDescriptor {
     struct Storage {
@@ -686,73 +765,63 @@ Result<FortranEvaluator::EvalResult> FortranEvaluator::evaluate(
     LLVMEvaluator &e = get_llvm_evaluator();
     e.add_module(std::move(m));
 #endif
+    const bool trap = interruptible();
     if (has_setup) {
-        e.execfn<void>(setup_fn);
+        run_cell_code<void>(e, trap, setup_fn);
     }
     if (has_program) {
-        e.execfn<void>(program_fn);
+        run_cell_code<void>(e, trap, program_fn);
     }
     if (return_type == "integer4") {
-        int32_t r = e.execfn<int32_t>(run_fn);
+        int32_t r = run_cell_code<int32_t>(e, trap, run_fn);
         result.type = EvalResult::integer4;
         result.i32 = r;
     } else if (return_type == "integer8") {
-        int64_t r = e.execfn<int64_t>(run_fn);
+        int64_t r = run_cell_code<int64_t>(e, trap, run_fn);
         result.type = EvalResult::integer8;
         result.i64 = r;
     } else if (return_type == "real4") {
-        float r = e.execfn<float>(run_fn);
+        float r = run_cell_code<float>(e, trap, run_fn);
         result.type = EvalResult::real4;
         result.f32 = r;
     } else if (return_type == "real8") {
-        double r = e.execfn<double>(run_fn);
+        double r = run_cell_code<double>(e, trap, run_fn);
         result.type = EvalResult::real8;
         result.f64 = r;
     } else if (return_type == "complex4") {
         result.type = EvalResult::complex4;
         if (compiler_options.platform == Platform::Windows) {
             // The JIT returns the two floats in an i64, not a C++ class.
-            uint64_t r = e.execfn<uint64_t>(run_fn);
+            uint64_t r = run_cell_code<uint64_t>(e, trap, run_fn);
             float parts[2];
             static_assert(sizeof(parts) == sizeof(r));
             std::memcpy(parts, &r, sizeof(r));
             result.c32.re = parts[0];
             result.c32.im = parts[1];
         } else {
-#if defined(__aarch64__) && defined(__linux__)
-            // On Linux/AArch64 the JIT function returns complex_4 as <2 x float>
-            // in V0 (see get_function_type() in llvm_utils.cpp), while
-            // std::complex<float> follows the HFA convention (S0+S1), so the
-            // imaginary part came back as garbage. Read the vector lanes.
-            typedef float v2f32 __attribute__((vector_size(8)));
-            v2f32 r = e.execfn<v2f32>(run_fn);
-            result.c32.re = r[0];
-            result.c32.im = r[1];
-#else
-            std::complex<float> r = e.execfn<std::complex<float>>(run_fn);
+            std::complex<float> r = run_cell_code<std::complex<float>>(e, trap, run_fn);
             result.c32.re = r.real();
             result.c32.im = r.imag();
-#endif
         }
     } else if (return_type == "complex8") {
         result.type = EvalResult::complex8;
         if (compiler_options.platform == Platform::Windows) {
             double parts[2];
-            e.execfn<void>(run_fn, parts);
+            run_cell_code<void>(e, trap, run_fn, parts);
             result.c64.re = parts[0];
             result.c64.im = parts[1];
         } else {
-            std::complex<double> r = e.execfn<std::complex<double>>(run_fn);
+            std::complex<double> r = run_cell_code<std::complex<double>>(e, trap, run_fn);
             result.c64.re = r.real();
             result.c64.im = r.imag();
         }
     } else if (return_type == "logical") {
-        int32_t r = e.execfn<int32_t>(run_fn);
+        int32_t r = run_cell_code<int32_t>(e, trap, run_fn);
         result.type = EvalResult::boolean;
         result.b = (r != 0);
     } else if (return_type == "character") {
         StringDescriptor descriptor;
-        e.execfn<void>(run_fn, descriptor.pointer());
+        run_cell_code<void>(e, trap, run_fn, descriptor.pointer());
         result.type = EvalResult::character;
         char *data = descriptor.data();
         int64_t length = descriptor.length();
@@ -767,7 +836,7 @@ Result<FortranEvaluator::EvalResult> FortranEvaluator::evaluate(
             e.execfn<void>("_lfortran_free_alloc", allocator, data);
         }
     } else if (return_type == "void") {
-        e.execfn<void>(run_fn);
+        run_cell_code<void>(e, trap, run_fn);
         result.type = EvalResult::statement;
     } else if (return_type == "none") {
         result.type = has_program ? EvalResult::statement : EvalResult::none;
@@ -848,9 +917,24 @@ std::string FortranEvaluator::CellResult::error_text() const {
     return error_value;
 }
 
+bool FortranEvaluator::interrupt_supported() {
+#if defined(HAVE_LFORTRAN_LLVM) && !defined(__EMSCRIPTEN__)
+    return LLVMEvaluator::interrupt_supported();
+#else
+    return false;
+#endif
+}
+
+bool FortranEvaluator::interruptible() const {
+    return interrupt_supported() && !compiler_options.openmp;
+}
+
 FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
         bool verbose, const CellIO &io) {
     LCOMPILERS_ASSERT(compiler_options.interactive);
+    // Cells compiled now poll for an interrupt if this session can be
+    // interrupted. Procedures stay compiled, so this holds for the session.
+    compiler_options.cell_interrupts = interruptible();
     CellResult out;
     // What the cell writes goes to io.output before anything it displays,
     // clears or reads.
@@ -871,14 +955,37 @@ FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
     };
 #ifndef __EMSCRIPTEN__
     CellMailbox mailbox;
-    const bool threaded = bool(io.output);
+    // The caller sets a flag; the cell's thread stops at its next poll
+    // (LLVMEvaluator::run_interruptible).
+    const bool interruptible_cell = io.interrupt_requested && interruptible();
+#ifdef HAVE_LFORTRAN_LLVM
+    if (interruptible_cell) LLVMEvaluator::clear_interrupt();
+#endif
+    const bool threaded = bool(io.output) || interruptible_cell;
     const auto owner = std::this_thread::get_id();
     bool process_exiting = false; // Only accessed by the caller.
+    bool interrupting = false;    // Likewise.
+    auto poll_interrupt = [&]() {
+        if (!interruptible_cell) return;
+        if (!interrupting) {
+            try { interrupting = io.interrupt_requested(); }
+            catch (...) { interrupting = true; }
+        }
+#ifdef HAVE_LFORTRAN_LLVM
+        // The cell stops at its next poll.
+        if (interrupting) LLVMEvaluator::request_interrupt();
+#endif
+    };
 #endif
     auto dispatch = [&](const std::function<void()> &action) {
 #ifndef __EMSCRIPTEN__
         if (threaded && std::this_thread::get_id() != owner) {
-            mailbox.call(action);
+            // Before the cell continues, so that it sees an interrupt that
+            // ended the action (an input wait).
+            mailbox.call([&]() {
+                action();
+                poll_interrupt();
+            });
             return;
         }
 #endif
@@ -946,17 +1053,20 @@ FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
     DisplayContext display{hooks_io, ""};
     InputContext input{hooks_io, ""};
     struct Hooks {
-        Hooks(DisplayContext &display, InputContext &input) {
+        Hooks(DisplayContext &display, InputContext &input,
+                std::vector<LocationManager::FileLocations> &cells) {
             [[maybe_unused]] void *previous = _lfortran_set_display_hooks(display_data_hook,
                 clear_output_hook, &display);
             LCOMPILERS_ASSERT(previous == nullptr);
             _lfortran_stdin_install(input.io.input ? read_input : nullptr, &input);
+            _lfortran_set_source_provider(cell_source, &cells);
         }
         ~Hooks() {
+            _lfortran_set_source_provider(nullptr, nullptr);
             _lfortran_stdin_reset();
             _lfortran_set_display_hooks(nullptr, nullptr, nullptr);
         }
-    } hooks(display, input);
+    } hooks(display, input, cell_files);
     LocationManager lm;
     diag::Diagnostics diagnostics;
     PassManager passes;
@@ -1054,6 +1164,22 @@ FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
                 out.error_name = "DisplayError";
                 out.error_value = "display failed: " + display.error;
             }
+#ifdef HAVE_LFORTRAN_LLVM
+        } catch (const CellInterrupted &) {
+            _lfortran_reset_after_interrupt();
+            out.ok = false;
+            out.value = {};
+            out.interrupted = true;
+            out.error_name = "KeyboardInterrupt";
+            out.error_value = "cell execution interrupted";
+        } catch (const CellFailed &) {
+            // The runtime wrote the error to the cell's stderr.
+            _lfortran_reset_after_interrupt();
+            out.ok = false;
+            out.value = {};
+            out.error_name = "RuntimeError";
+            out.error_value.clear();
+#endif
         } catch (const LCompilersException &error) {
             out.ok = false;
             out.internal_error = true;
@@ -1077,6 +1203,10 @@ FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
 #ifndef __EMSCRIPTEN__
         if (threaded) {
             std::exception_ptr worker_error;
+            // A callback that is already true must set the flag before the
+            // cell compiles and runs. A one-statement cell has no later poll
+            // if that race is lost.
+            poll_interrupt();
             CellThread worker([&]() {
                 try { execute_cell(); }
                 catch (...) { worker_error = std::current_exception(); }
@@ -1084,12 +1214,16 @@ FortranEvaluator::CellResult FortranEvaluator::execute(const std::string &code,
             });
             bool done;
             do {
+                poll_interrupt();
                 try { drain_output(false); }
                 catch (...) {} // Saved above; keep servicing hooks until join.
                 done = mailbox.service();
                 if (process_exiting) mailbox.await_process_exit();
             } while (!done);
             worker.join();
+#ifdef HAVE_LFORTRAN_LLVM
+            if (interruptible_cell) LLVMEvaluator::clear_interrupt();
+#endif
             drain_output(true);
             if (worker_error) std::rethrow_exception(worker_error);
         } else
@@ -1125,11 +1259,10 @@ Result<std::string> FortranEvaluator::get_ast(const std::string &code,
     }
 }
 
-Result<LFortran::AST::TranslationUnit_t*> FortranEvaluator::get_ast2(
+Result<std::string> FortranEvaluator::get_prescan(
             const std::string &code_orig, LocationManager &lm,
             diag::Diagnostics &diagnostics)
 {
-    // Src -> AST
     // Every interactive entry point comes through here, so this is where a
     // cell is opened: the kernel calls get_ast() and get_asr() directly for
     // its magics, and closing a cell that was never opened reads off the end
@@ -1166,8 +1299,9 @@ Result<LFortran::AST::TranslationUnit_t*> FortranEvaluator::get_ast2(
                             compiler_options.po.include_dirs.begin(),
                             compiler_options.po.include_dirs.end());
         Result<std::string> prescan_res = LFortran::prescan(*code, lm,
-            compiler_options.fixed_form, compiler_options.openmp, include_dirs,
-            diagnostics);
+            compiler_options.fixed_form,
+            compiler_options.fixed_form_line_length, compiler_options.openmp,
+            compiler_options.c_preprocessor, include_dirs, diagnostics);
         if (prescan_res.ok) {
             tmp = prescan_res.result;
         } else {
@@ -1178,8 +1312,21 @@ Result<LFortran::AST::TranslationUnit_t*> FortranEvaluator::get_ast2(
         code = &tmp;
     }
     if (compiler_options.interactive) close_cell(*code, lm);
+    return *code;
+}
+
+Result<LFortran::AST::TranslationUnit_t*> FortranEvaluator::get_ast2(
+            const std::string &code_orig, LocationManager &lm,
+            diag::Diagnostics &diagnostics)
+{
+    // Src -> AST
+    Result<std::string> code = get_prescan(code_orig, lm, diagnostics);
+    if (!code.ok) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return code.error;
+    }
     Result<LFortran::AST::TranslationUnit_t*>
-        res = LFortran::parse(al, *code, diagnostics, compiler_options,
+        res = LFortran::parse(al, code.result, diagnostics, compiler_options,
             compiler_options.interactive ? cell_start : 0);
     if (res.ok) {
         return res.result;
@@ -1450,6 +1597,15 @@ static void relink_copied_symbols(Allocator &al, SymbolTable *scope,
                 if (copy != nullptr && ASR::is_a<ASR::Struct_t>(
                         *ASRUtils::symbol_get_past_external(copy))) {
                     st->m_parent = copy;
+                }
+            }
+            // A kind specialization names its template in the same way.
+            if (st->m_kind_template != nullptr) {
+                ASR::symbol_t *copy = scope->resolve_symbol(
+                    ASRUtils::symbol_name(st->m_kind_template));
+                if (copy != nullptr && ASR::is_a<ASR::Struct_t>(
+                        *ASRUtils::symbol_get_past_external(copy))) {
+                    st->m_kind_template = copy;
                 }
             }
             relink_copied_symbols(al, st->m_symtab, tu);
@@ -2300,6 +2456,39 @@ Result<std::string> FortranEvaluator::get_julia(const std::string &code,
     symbol_table = old_symbol_table;
     if (asr.ok) {
         return asr_to_julia(al, *asr.result, diagnostics);
+    } else {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return asr.error;
+    }
+}
+
+Result<std::string> FortranEvaluator::get_lean(const std::string &code,
+    LocationManager &lm, diag::Diagnostics &diagnostics,
+    const std::string &filename)
+{
+    // Src -> AST -> ASR -> Lean
+    SymbolTable *old_symbol_table = symbol_table;
+    symbol_table = nullptr;
+    Result<ASR::TranslationUnit_t*> asr = get_asr2(code, lm, diagnostics);
+    symbol_table = old_symbol_table;
+    if (asr.ok) {
+        return asr_to_lean(*asr.result, diagnostics, filename);
+    } else {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return asr.error;
+    }
+}
+
+Result<std::string> FortranEvaluator::get_lean_exec(const std::string &code,
+    LocationManager &lm, diag::Diagnostics &diagnostics,
+    const std::string &filename)
+{
+    SymbolTable *old_symbol_table = symbol_table;
+    symbol_table = nullptr;
+    Result<ASR::TranslationUnit_t*> asr = get_asr2(code, lm, diagnostics);
+    symbol_table = old_symbol_table;
+    if (asr.ok) {
+        return asr_to_lean_exec(*asr.result, diagnostics, filename);
     } else {
         LCOMPILERS_ASSERT(diagnostics.has_error())
         return asr.error;

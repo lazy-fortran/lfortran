@@ -1,19 +1,21 @@
-! An allocatable array with a vector subscript on both sides of an
-! assignment: x(v) is a section, not reallocated.
+module m_vector_subscript_04
+   implicit none
+contains
+   function twice(arr) result(r)
+      integer, intent(in) :: arr(:)
+      integer :: r(size(arr))
+      r = 2*arr
+   end function twice
+end module m_vector_subscript_04
+
 program vector_subscript_04
-    use, intrinsic :: iso_fortran_env, only: int64
-    implicit none
-    integer, allocatable :: x(:), v(:), y(:)
-    integer(int64), allocatable :: z(:), w(:)
-    x = [1, 2, 3, 4]
-    v = [1, 3]
-    y = [5, 6]
-    x(v) = x(v) + y
-    print *, x
-    if (any(x /= [6, 2, 9, 4])) error stop
-    z = [10_int64, 20_int64, 30_int64, 40_int64]
-    w = [1_int64, 2_int64]
-    z(v) = z(v) + w
-    print *, z
-    if (any(z /= [11_int64, 20_int64, 32_int64, 40_int64])) error stop
-end program
+   use m_vector_subscript_04
+   implicit none
+   integer :: b(4) = [10, 20, 30, 40]
+   integer :: k(4) = [4, 3, 2, 1]
+   integer :: t(4, 1) = reshape([1, 2, 3, 4], [4, 1])
+   integer :: r(4)
+   ! Nested vector subscript as a function actual: b(k(t(:,1))) is [40, 30, 20, 10].
+   r = twice(b(k(t(:, 1))))
+   if (any(r /= [80, 60, 40, 20])) error stop
+end program vector_subscript_04

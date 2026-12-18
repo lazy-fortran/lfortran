@@ -2,11 +2,11 @@
     "basename": "llvm-procedure_declaration_interface-cb6ba53",
     "cmd": "lfortran --no-color --show-llvm {infile} -o {outfile}",
     "infile": "tests/asr/compile/procedure_declaration_interface.asr",
-    "infile_hash": "23ae17880a1d986d9caee803e20623d0c3e2cef8e893f0f61f615653",
+    "infile_hash": "805d96078b321fc4eb5c275ebe0787a3c3feccdc57683f28d83386b1",
     "outfile": null,
     "outfile_hash": null,
     "stdout": "llvm-procedure_declaration_interface-cb6ba53.stdout",
-    "stdout_hash": "23305c94bd317ac2810b9e7c99147dcc92184a03530d43756968b0eb",
+    "stdout_hash": "668950a5e5680211ca594d8252ea8d5653a214248fdfe6cf307c5239",
     "stderr": null,
     "stderr_hash": null,
     "returncode": 0

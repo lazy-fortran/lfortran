@@ -18,6 +18,27 @@ enum Platform {
     OpenBSD,
 };
 
+enum class CodeModel {
+    Default,
+    Tiny,
+    Small,
+    Kernel,
+    Medium,
+    Large,
+};
+
+inline std::string code_model_to_string(CodeModel cm) {
+    switch (cm) {
+        case CodeModel::Default: return "default";
+        case CodeModel::Tiny: return "tiny";
+        case CodeModel::Small: return "small";
+        case CodeModel::Kernel: return "kernel";
+        case CodeModel::Medium: return "medium";
+        case CodeModel::Large: return "large";
+    }
+    return "default";
+}
+
 std::string pf2s(Platform);
 Platform get_platform();
 // The kind of the real type that is C `long double` on the target given by
@@ -28,6 +49,18 @@ int get_c_pointer_kind(const std::string &target_triple);
 // distinct real kind only when this is 10 (x87 extended precision).
 void set_active_c_long_double_kind(int kind);
 int get_active_c_long_double_kind();
+
+// A real kind with its decimal precision and decimal exponent range
+struct RealKindSpec {
+    int kind;
+    int64_t precision;
+    int64_t range;
+};
+// The real kinds of a target whose C long double has the given kind, in the
+// order selected_real_kind searches them: increasing precision, then range,
+// then kind. Kind 10 (x87 extended precision) is present only when the
+// C long double is that type.
+std::vector<RealKindSpec> get_supported_real_kinds(int c_long_double_kind);
 
 std::string get_unique_ID();
 int visualize_json(std::string &astr_data_json, LCompilers::Platform os);
@@ -42,6 +75,13 @@ struct PassOptions {
     std::vector<std::filesystem::path> include_dirs;
 
     int default_integer_kind = 4;
+    // Kind of an undecorated REAL and of a default real literal.
+    // -fdefault-real-8 sets this to 8.
+    int default_real_kind = 4;
+    // Kind of DOUBLE PRECISION and of a d-exponent literal (1.0d0).
+    // -fdefault-double-8 keeps this at 8. -fdefault-real-8 does not
+    // promote it to kind 16.
+    int default_double_kind = 8;
     // The kind of C `long double` on the target, which the intrinsic
     // iso_c_binding module gives as `c_long_double`
     int c_long_double_kind = get_c_long_double_kind("");
@@ -55,8 +95,11 @@ struct PassOptions {
     std::string runtime_library_dir;
     bool always_run = false; // for unused_functions pass
     bool inline_external_symbol_calls = true; // for inline_function_calls pass
-    bool fast = false; // is fast flag enabled.
+    bool fast = false; // optimizations of --fast and --fast-safe
     bool no_fast_math = false; // disable fast-math optimizations (NaN, Inf, etc.)
+    // --fast-safe: the optimizations of --fast, with every runtime check
+    // still on. LLVM is not told that a runtime error cannot happen.
+    bool fast_safe = false;
     bool verbose = false; // For developer debugging
     bool dump_all_passes = false; // For developer debugging
     bool dump_fortran = false; // For developer debugging
@@ -69,6 +112,11 @@ struct PassOptions {
     // read back from a `.mod` file is defined elsewhere and this translation
     // unit only refers to it.
     bool separate_compilation = false;
+    // The code generator only declares a procedure that another translation
+    // unit defines (`ASRUtils::is_defined_elsewhere`) and never emits its
+    // body, so the passes need not lower that body. Only the LLVM backend
+    // does so; the other code generators emit every body they are given.
+    bool skip_bodies_defined_elsewhere = false;
     std::vector<int64_t> skip_optimization_func_instantiation;
     bool module_name_mangling = false;
     bool intrinsic_module_name_mangling = false;
@@ -145,6 +193,21 @@ struct PassOptions {
     // The number of activations of a host that can hold a procedure value of
     // one of its internal procedures at the same time (nested_vars)
     int64_t internal_procedure_thunks = 8;
+
+    // --fast may tell LLVM that a runtime error cannot happen: signed
+    // overflow is `nsw`, dummies are `noalias` with TBAA, and floating-point
+    // math is `nnan` and `ninf`. --fast-safe keeps the optimizations and
+    // does not.
+    bool assume_no_runtime_errors() const {
+        return fast && !fast_safe;
+    }
+};
+
+// A `-D` or `-U` command line option of the C preprocessor
+struct CPreprocessorMacroOption {
+    // `-U text` if true, `-D text` otherwise
+    bool undefine = false;
+    std::string text;
 };
 
 struct CompilerOptions {
@@ -157,9 +220,19 @@ struct CompilerOptions {
     PassOptions po;
 
     bool fixed_form = false;
+    // In fixed form, text after this column is ignored and a continued
+    // character literal is padded with blanks to it; 0 means the whole line
+    // is used, without padding (`-ffixed-line-length-N`, `-none`)
+    int fixed_form_line_length = 72;
     bool interactive = false;
+    // Emit the polls that let an interactive cell be interrupted (set by
+    // FortranEvaluator when it can interrupt cells; see
+    // doc/src/interactive_evaluation.md).
+    bool cell_interrupts = false;
     bool c_preprocessor = false;
-    std::vector<std::string> c_preprocessor_defines;
+    // The -D and -U options, applied in command line order: `-DX -UX`
+    // leaves X undefined and `-UX -DX` defines it
+    std::vector<CPreprocessorMacroOption> c_preprocessor_macro_options;
     bool prescan = true;
     bool disable_main = false;
     bool symtab_only = false;
@@ -237,6 +310,7 @@ struct CompilerOptions {
     std::string march = "";
     std::string mcpu = "";
     std::string mtune = "";
+    CodeModel code_model = CodeModel::Default;
     std::string arg_o = "";
     bool emit_debug_info = false;
     bool enable_cpython = false;

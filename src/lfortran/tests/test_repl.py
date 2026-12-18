@@ -73,8 +73,7 @@ def check_keeps_files_in_cwd(lfortran):
         path = os.path.join(cwd, "input")
         with open(path, "wb") as f:
             f.write(sentinel)
-        # The incomplete cells make the prompt quote them in a diagnostic,
-        # the unterminated string already when it checks for completeness.
+        # The incomplete cells make the prompt quote them in a diagnostic.
         code, out = run_repl(lfortran, cwd, ["integer :: trial_seed = 41",
             "trial_seed + 1", "integer :: x = ", 'x = "abc', "trial_seed",
             "'shared evaluation'", ".true.", "1.2345678901234567_8"])
@@ -110,7 +109,7 @@ def check_cell_output(lfortran):
             sys.exit("the prompt did not exit cleanly (code %d):\n%s"
                 % (code, out))
         for expected in [r"^\)\r?$", r"^1\.0\r?$", r"^2\r?$",
-                r"^warning: Different kinds of args in max0"]:
+                r"^warning: Different kinds of args in max is"]:
             if not re.search(expected, out, re.M):
                 sys.exit("expected %r in the prompt output:\n%s"
                     % (expected, out))
@@ -120,6 +119,70 @@ def check_cell_output(lfortran):
                 or "Return type" in out:
             sys.exit("unexpected verbose output of an inspection cell "
                 "(code %d):\n%s" % (code, out))
+
+
+@contextlib.contextmanager
+def kernel_prompt(lfortran, cwd, args=(), timeout=120):
+    """A prompt with its own kernel, started with `args`, which others can
+    join: yields its connection file. The prompt exits when it is left."""
+    p = subprocess.Popen([lfortran, "--no-color", *args], cwd=cwd,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    timer = threading.Timer(timeout, p.kill)
+    timer.start()
+    out = []
+    try:
+        while True:
+            line = p.stdout.readline()
+            out.append(line)
+            if not line:
+                sys.exit("the prompt exited before its kernel started:\n%s"
+                    % b"".join(out).decode(errors="replace"))
+            connection = re.search(rb"lfortran --connect (\S+)`", line)
+            if connection:
+                break
+        # The prompt's output is read on, so that it never blocks on it.
+        reader = threading.Thread(target=lambda: out.append(p.stdout.read()))
+        reader.start()
+        yield connection.group(1).decode()
+        p.stdin.write(CTRL_D)
+        p.stdin.close()
+        reader.join()
+        p.wait()
+    finally:
+        timer.cancel()
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+    if p.returncode != 0:
+        sys.exit("the prompt with the kernel did not exit cleanly "
+            "(code %d):\n%s" % (p.returncode,
+                b"".join(out).decode(errors="replace")))
+
+
+def check_cpp_directive(lfortran):
+    # The prompt does not report diagnostics itself when it checks whether a
+    # cell is complete: the kernel reports them once, with its own options.
+    # So with --cpp a directive line, which the kernel preprocesses, gets no
+    # warning, and in particular no suggestion to use --cpp, also in a
+    # prompt without --cpp that joined the kernel (#19851).
+    cells = ["#define X 1", 'x = "abc', "print *, 1"]
+    def run(args, warnings):
+        code, out = run_repl(lfortran, cwd, cells, args=args)
+        if code != 0 or "Exiting." not in out \
+                or not re.search(r"^1\r?$", out, re.M):
+            sys.exit("the prompt did not run the cells (code %d):\n%s"
+                % (code, out))
+        if out.count("#define ignored") != warnings:
+            sys.exit("expected %d warnings about the directive:\n%s"
+                % (warnings, out))
+        if len(re.findall(r'^1 \| x = "abc\r?$', out, re.M)) != 1:
+            sys.exit("expected the error in a cell once:\n%s" % out)
+    with working_directory() as cwd:
+        run(["--cpp"], 0)
+        run([], 1)
+        with kernel_prompt(lfortran, cwd, ["--cpp"]) as connection:
+            run(["--connect", connection], 0)
 
 
 def check_all_tokens(lfortran):
@@ -352,8 +415,9 @@ def check_read_from_terminal(lfortran):
 
 def check_interrupt_at_prompt(lfortran):
     # Ctrl-C at `>>>`, while the line editor has the terminal in raw mode,
-    # ends the prompt by SIGINT, as a shell expects, and its kernel. The
-    # terminal is left as it was, in line mode with echo.
+    # discards the line being edited and shows a new prompt, as in IPython.
+    # Repeated presses keep the prompt, its kernel and the session's state;
+    # Ctrl-D still exits and leaves the terminal in line mode with echo.
     try:
         import pty
         import termios
@@ -362,10 +426,77 @@ def check_interrupt_at_prompt(lfortran):
         return
     with working_directory() as cwd:
         repl = PtyRepl(pty, termios, lfortran, cwd, timeout=60)
+        code = None
+        try:
+            repl.cell("integer :: n = 41")
+            repl.wait(lambda: repl.prompts > repl.cells, "the prompt")
+            os.write(repl.fd, b"print *, 'discarded'")
+            for _ in range(3):
+                # Each Ctrl-C starts a new prompt, which queries the cursor.
+                prompts = repl.prompts
+                os.write(repl.fd, b"\x03")
+                if not repl.wait(lambda: repl.prompts > prompts,
+                        "a new prompt after Ctrl-C"):
+                    sys.exit("Ctrl-C at the prompt ended it:\n%s" % repl.text())
+                repl.cells += 1
+            repl.cell("print *, n + 1")
+            code = repl.exit()
+            lflag = termios.tcgetattr(repl.fd)[3]
+        finally:
+            if code is None:
+                os.kill(repl.pid, 9)
+                os.waitpid(repl.pid, 0)
+            os.close(repl.fd)
+    out = repl.text()
+    if code != 0 or "Exiting." not in out:
+        sys.exit("the prompt did not exit cleanly (code %d):\n%s" % (code, out))
+    if not re.search(r"^\s*42\r?$", out, re.M):
+        sys.exit("Ctrl-C at the prompt lost the session's state:\n%s" % out)
+    if re.search(r"^\s*discarded\r?$", out, re.M):
+        sys.exit("Ctrl-C at the prompt submitted the line:\n%s" % out)
+    if lflag & (termios.ICANON | termios.ECHO) != termios.ICANON | termios.ECHO:
+        sys.exit("the prompt left the terminal in raw mode:\n%s" % out)
+
+
+# A foreign call that a cell poll cannot stop: one system() call runs until
+# the command exits, so the kernel cannot stop the cell before it returns.
+# The command must not keep the terminal open after its kernel has ended.
+FOREIGN_WAIT = NEW_LINE.join([
+    "module foreign_wait",
+    "use iso_c_binding, only: c_int, c_char, c_null_char",
+    "interface",
+    "integer(c_int) function c_system(command) bind(c, name='system')",
+    "import :: c_int, c_char",
+    "character(kind=c_char), intent(in) :: command(*)",
+    "end function",
+    "end interface",
+    "end module"])
+
+
+def check_interrupt_escape(lfortran):
+    # Ctrl-C during a cell that ignores the interrupt: after a while, the
+    # prompt offers to end the session, and the next Ctrl-C ends the prompt
+    # by SIGINT, with its kernel and connection file.
+    try:
+        import pty
+        import termios
+    except ImportError:
+        print("skipped: no pseudo-terminals")
+        return
+    with working_directory() as cwd:
+        repl = PtyRepl(pty, termios, lfortran, cwd, timeout=120)
         status = None
         try:
-            repl.cell("integer :: n")
-            repl.wait(lambda: repl.prompts > repl.cells, "the prompt")
+            repl.cell(FOREIGN_WAIT)
+            repl.cell("use foreign_wait")
+            repl.cell("print '(a)', 'sleeping'; print *, c_system("
+                "'exec sleep 30 </dev/null >/dev/null 2>&1' // c_null_char)")
+            if not repl.wait(lambda: b"sleeping\r\n" in repl.out, "the cell to start"):
+                sys.exit("the prompt exited:\n%s" % repl.text())
+            os.write(repl.fd, b"\x03")
+            if not repl.wait(lambda: b"Press Ctrl-C again" in repl.out,
+                    "the offer to end the session"):
+                sys.exit("the prompt exited:\n%s" % repl.text())
             os.write(repl.fd, b"\x03")
             repl.wait(lambda: False, "the prompt to exit")
             _, status = os.waitpid(repl.pid, 0)
@@ -474,9 +605,11 @@ def main():
     args = parser.parse_args()
     check_keeps_files_in_cwd(os.path.abspath(args.lfortran))
     check_cell_output(os.path.abspath(args.lfortran))
+    check_cpp_directive(os.path.abspath(args.lfortran))
     check_all_tokens(os.path.abspath(args.lfortran))
     check_read_from_terminal(os.path.abspath(args.lfortran))
     check_interrupt_at_prompt(os.path.abspath(args.lfortran))
+    check_interrupt_escape(os.path.abspath(args.lfortran))
     check_compiled_read_from_terminal(os.path.abspath(args.lfortran))
     print("ok")
 

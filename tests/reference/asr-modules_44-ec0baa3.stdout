@@ -243,8 +243,8 @@
                                     )]
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             fpm_cmd_settings:
@@ -302,6 +302,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             fpm_new_settings:
                                 (Struct
@@ -358,6 +359,7 @@
                                     ()
                                     2 fpm_cmd_settings
                                     []
+                                    ()
                                 ),
                             warnwrite:
                                 (ExternalSymbol
@@ -477,8 +479,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 )
                         })

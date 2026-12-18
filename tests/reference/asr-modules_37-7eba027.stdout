@@ -98,7 +98,7 @@
                                                                     Private
                                                                     Required
                                                                     .false.
-                                                                    .false.
+                                                                    .true.
                                                                     .false.
                                                                     ()
                                                                     .false.
@@ -507,8 +507,8 @@
                                     )]
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             build_target_ptr:
@@ -602,6 +602,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             build_target_t:
                                 (Struct
@@ -658,6 +659,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             cmd_build:
                                 (Function
@@ -812,8 +814,8 @@
                                     )]
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             fpm_build_settings:
@@ -842,6 +844,7 @@
                                     ()
                                     2 fpm_cmd_settings
                                     []
+                                    ()
                                 ),
                             fpm_cmd_settings:
                                 (Struct
@@ -900,6 +903,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             fpm_model_t:
                                 (Struct
@@ -927,6 +931,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             string_t:
                                 (Struct
@@ -983,6 +988,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     modules_37_fpm_backend

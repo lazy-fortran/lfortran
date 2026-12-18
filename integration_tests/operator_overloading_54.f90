@@ -1,61 +1,47 @@
-! The size of a function result declared by size() of a dummy whose actual
-! argument is a defined operation, here an elemental user minus of arrays
-! whose extents are components of a derived-type dummy.
-module operator_overloading_54_ops
+module operator_overloading_54_mod
     implicit none
-    type :: iv
-        real(8) :: lo = 0, hi = 0
+    type :: vec_t
+        integer :: v
     end type
-    interface operator(-)
-        module procedure sub
+    interface operator(*)
+        module procedure mul_vec
+    end interface
+    interface operator(/)
+        module procedure div_vec
     end interface
 contains
-    elemental function sub(a, b) result(c)
-        type(iv), intent(in) :: a, b
-        type(iv) :: c
-        c%lo = a%lo - b%hi
-        c%hi = a%hi - b%lo
+    function mul_vec(a, b) result(r)
+        type(vec_t), intent(in) :: a, b
+        integer :: r
+        r = a%v * b%v
     end function
-    pure function matvec(a, x) result(y)
-        type(iv), intent(in) :: a(:, :), x(:)
-        type(iv) :: y(size(a, 1))
-        integer :: i
-        do i = 1, size(a, 1)
-            y(i)%lo = sum(a(i, :)%lo*x%lo)
-            y(i)%hi = sum(a(i, :)%hi*x%hi)
-        end do
-    end function
-end module
 
-module operator_overloading_54_state
-    use operator_overloading_54_ops, only: iv, operator(-), matvec
-    implicit none
-    type :: state_t
-        integer :: n = 0
-        type(iv), allocatable :: d(:)
-    end type
-contains
-    subroutine step(state)
-        type(state_t), intent(inout) :: state
-        type(iv) :: qa(state%n, state%n), qb(state%n, state%n)
-        qa%lo = 2
-        qa%hi = 3
-        qb%lo = 1
-        qb%hi = 1
-        state%d = matvec(qa - qb, state%d)
-    end subroutine
+    function div_vec(a, b) result(r)
+        type(vec_t), intent(in) :: a, b
+        integer :: r
+        r = a%v / b%v
+    end function
 end module
 
 program operator_overloading_54
-    use operator_overloading_54_ops, only: iv
-    use operator_overloading_54_state, only: state_t, step
+    use operator_overloading_54_mod
     implicit none
-    type(state_t) :: s
-    s%n = 2
-    allocate(s%d(2))
-    s%d%lo = 1
-    s%d%hi = 1
-    call step(s)
-    print *, s%d%lo, s%d%hi
-    if (any(s%d%lo /= 2) .or. any(s%d%hi /= 4)) error stop
+    type(vec_t) :: x(2)
+    integer :: r1, r2, r3, r4
+
+    x(1) = vec_t(12)
+    x(2) = vec_t(4)
+
+    ! Fortran operator precedence: * and / bind tighter than unary - and +
+    ! so -x(1)*x(2) must be parsed as -(x(1)*x(2)), not (-x(1))*x(2).
+    r1 = -x(1) * x(2)
+    r2 = -x(1) / x(2)
+    r3 = +x(1) * x(2)
+    r4 = +x(1) / x(2)
+
+    print *, r1, r2, r3, r4
+    if (r1 /= -48) error stop 1
+    if (r2 /= -3) error stop 2
+    if (r3 /= 48) error stop 3
+    if (r4 /= 3) error stop 4
 end program

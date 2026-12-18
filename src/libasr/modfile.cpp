@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <string>
 
 #include <libasr/config.h>
@@ -11,7 +12,47 @@ namespace LCompilers {
 
 const std::string lfortran_modfile_type_string = "LCompilers Modfile";
 
-inline void save_asr(const ASR::TranslationUnit_t &m, std::string& asr_string, LCompilers::LocationManager lm) {
+// The INCLUDE files of `file`, recursively. An INCLUDE file is not
+// preprocessed, so only the locations of the prescanner are saved.
+template <typename Writer>
+void save_includes(Writer &b, const LocationManager::FileLocations &file) {
+    b.write_int32(checked_integer_cast<uint32_t>(file.includes.size()));
+    for (size_t i = 0; i < file.includes.size(); i++) {
+        const LocationManager::FileLocations &include = file.includes[i];
+        b.write_int32(file.include_intervals[i]);
+        b.write_string(include.in_filename);
+        for (const std::vector<uint32_t> *v : {&include.out_start,
+                &include.in_start, &include.in_newlines}) {
+            b.write_int32(checked_integer_cast<uint32_t>(v->size()));
+            for (auto x: *v) {
+                b.write_int32(x);
+            }
+        }
+        save_includes(b, include);
+    }
+}
+
+template <typename Reader>
+void load_includes(Reader &b, LocationManager::FileLocations &file) {
+    int32_t n_includes = b.read_int32();
+    for (int i = 0; i < n_includes; i++) {
+        LocationManager::FileLocations include;
+        file.include_intervals.push_back(b.read_int32());
+        include.in_filename = b.read_string();
+        for (std::vector<uint32_t> *v : {&include.out_start,
+                &include.in_start, &include.in_newlines}) {
+            int32_t n = b.read_int32();
+            for (int j = 0; j < n; j++) {
+                v->push_back(b.read_int32());
+            }
+        }
+        load_includes(b, include);
+        file.includes.push_back(include);
+    }
+}
+
+inline void save_asr(const ASR::TranslationUnit_t &m, std::string& asr_string, LCompilers::LocationManager lm,
+        bool omit_function_bodies = false) {
     #ifdef WITH_LFORTRAN_BINARY_MODFILES
     BinaryWriter b;
 #else
@@ -33,9 +74,15 @@ inline void save_asr(const ASR::TranslationUnit_t &m, std::string& asr_string, L
     // Export ASR:
     // Currently empty.
 
-    // Full LocationManager:
-    b.write_int32(checked_integer_cast<uint32_t>(lm.files.size()));
-    for(auto file: lm.files) {
+    // The LocationManager of the module's own source file. lm.files[0] is
+    // that file; the others are the files of the modules this compilation
+    // loaded, which their own module files describe. load_modfile() uses
+    // only the first file, and writing all of them made each module file
+    // repeat the line tables of every module it depends on.
+    size_t n_files = std::min<size_t>(lm.files.size(), 1);
+    b.write_int32(checked_integer_cast<uint32_t>(n_files));
+    for (size_t i_file = 0; i_file < n_files; i_file++) {
+        const LCompilers::LocationManager::FileLocations &file = lm.files[i_file];
         // std::vector<FileLocations> files;
         b.write_string(file.in_filename);
         b.write_int32(file.current_line);
@@ -90,16 +137,20 @@ inline void save_asr(const ASR::TranslationUnit_t &m, std::string& asr_string, L
         for(auto i: file.in_newlines0) {
             b.write_int32(i);
         }
+
+        // std::vector<uint32_t> include_intervals, std::vector<FileLocations> includes
+        save_includes(b, file);
     }
 
-    // std::vector<uint32_t> file_ends
-    b.write_int32(checked_integer_cast<uint32_t>(lm.file_ends.size()));
-    for(auto i: lm.file_ends) {
-        b.write_int32(i);
+    // std::vector<uint32_t> file_ends, of the files written above
+    size_t n_file_ends = std::min<size_t>(lm.file_ends.size(), n_files);
+    b.write_int32(checked_integer_cast<uint32_t>(n_file_ends));
+    for (size_t i = 0; i < n_file_ends; i++) {
+        b.write_int32(lm.file_ends[i]);
     }
 
-    // Full ASR:
-    b.write_string(serialize(m));
+    // Full ASR (or interface-only ASR when omit_function_bodies is set):
+    b.write_string(serialize(m, omit_function_bodies));
 
     asr_string = b.get_str();
 }
@@ -116,7 +167,8 @@ inline void save_asr(const ASR::TranslationUnit_t &m, std::string& asr_string, L
 
     Comments below show some possible future improvements to the mod format.
 */
-std::string save_modfile(const ASR::TranslationUnit_t &m, LCompilers::LocationManager lm) {
+std::string save_modfile(const ASR::TranslationUnit_t &m, LCompilers::LocationManager lm,
+        bool omit_function_bodies) {
     LCOMPILERS_ASSERT(m.m_symtab->get_scope().size()== 1);
     for (auto &a : m.m_symtab->get_scope()) {
         LCOMPILERS_ASSERT(ASR::is_a<ASR::Module_t>(*a.second));
@@ -124,7 +176,7 @@ std::string save_modfile(const ASR::TranslationUnit_t &m, LCompilers::LocationMa
     }
 
     std::string asr_string;
-    save_asr(m, asr_string, lm);
+    save_asr(m, asr_string, lm, omit_function_bodies);
     return asr_string;
 }
 
@@ -205,6 +257,8 @@ inline bool load_serialised_asr(const std::string &s, std::string& asr_binary,
         for(int i=0; i<n_in_newlines0; i++) {
             file.in_newlines0.push_back(b.read_int32());
         }
+
+        load_includes(b, file);
 
         serialized_lm.files.push_back(file);
     }

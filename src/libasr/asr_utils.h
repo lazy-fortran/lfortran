@@ -16,6 +16,7 @@
 
 #include <libasr/assert.h>
 #include <libasr/asr.h>
+#include <libasr/asr_type_table.h>
 #include <libasr/string_utils.h>
 #include <libasr/utils.h>
 #include <libasr/casting_utils.h>
@@ -29,6 +30,7 @@
 #include <libasr/asr_walk_visitor.h>
 #include <libasr/runtime/lfortran_float128_quadmath.h>
 #include <libasr/runtime/lfortran_complex128.h>
+#include <libasr/runtime/lfortran_int128.h>
 
 #include <cmath>
 #include <complex>
@@ -90,6 +92,23 @@ inline std::string strip_genericprocedure_suffix(const std::string &sym_name) {
         return sym_name.substr(0, sym_name.size() - genericprocedure_suffix.size());
     }
     return sym_name;
+}
+
+// True for compiler-provided runtime modules loaded from a `.mod` file that
+// do not ship a separate compiled object file; their procedures are emitted
+// into each translation unit that uses them and merged by the linker.
+inline bool is_header_only_runtime_module(const ASR::Module_t &m) {
+    return m.m_intrinsic || startswith(m.m_name, "lfortran_intrinsic");
+}
+
+// True when a module loaded from its `.mod` file already has its procedures
+// and globals defined in its own object file (either because this translation
+// unit is compiled with `--separate-compilation`, or because the module itself
+// was compiled separately for the host).
+inline bool is_module_defined_separately(const ASR::Module_t &m,
+        bool separate_compilation) {
+    return m.m_loaded_from_mod
+        && (separate_compilation || m.m_host_only_object);
 }
 
 ASR::symbol_t* import_class_procedure(Allocator &al, const Location& loc,
@@ -154,11 +173,16 @@ void set_null_context_from_variable(Allocator& al, const Location& loc,
 ASR::symbol_t* resolve_struct_assign_symbol(ASR::Struct_t* s);
 ASR::symbol_t* resolve_struct_assign_symbol(ASR::expr_t* expression);
 
-// The procedure that an assignment of `s` to `s` is defined by, or nullptr
-// when there is none. `resolve_struct_assign_symbol` alone is not enough: it
-// answers with any `~assign` visible from the type, whose procedures may all
-// take other types, so the procedures are matched against `s` here.
-ASR::symbol_t* resolve_struct_defined_assignment_proc(ASR::Struct_t* s);
+struct StructDefinedAssignment {
+    ASR::Function_t* procedure = nullptr;
+    ASR::StructMethodDeclaration_t* dispatch_binding = nullptr;
+};
+
+// Resolve scalar assignment of `s` to `s`, including inherited overrides.
+// A polymorphic component retains its binding for dynamic dispatch; otherwise
+// only an executable procedure can be returned, never a deferred interface.
+StructDefinedAssignment resolve_struct_defined_assignment(
+    ASR::Struct_t* s, bool is_polymorphic);
 
 // An intrinsic assignment whose variable is of derived type does more than
 // copy the components across. F2018 7.5.6.3 p1: the variable is finalized
@@ -169,9 +193,10 @@ ASR::symbol_t* resolve_struct_defined_assignment_proc(ASR::Struct_t* s);
 // into the variable, so this reports whether assigning to `struct_sym` does
 // either, in which case the value has to exist before the variable is
 // written: built straight into the variable it would skip them.
-// Only a component declared by the type itself is looked at. A component the
-// type inherits is written through the parent component, which is a component
-// of derived type in its own right (F2018 7.5.7.2) and is copied as one.
+// A component the type inherits is written through the parent component,
+// which is a component of derived type in its own right (F2018 7.5.7.2): the
+// parent type's defined assignment applies to it, and when it has none, the
+// parent component is assigned component by component in the same way.
 bool struct_assignment_is_more_than_a_copy(ASR::symbol_t* struct_sym);
 
 // Whether finalizing an entity of the derived type `struct_sym` does anything
@@ -185,6 +210,13 @@ bool struct_needs_finalization(ASR::symbol_t* struct_sym);
 // a member's storage is set up at run time when the type is a parameter, so
 // the scope that declares the parameter owns that storage.
 bool struct_has_character_member(ASR::Struct_t* struct_type);
+
+// Whether an entity of the derived type `struct_type` owns storage outside
+// its own bytes, so that a bytewise copy of it would share that storage: the
+// type, a type it extends, or a nonpointer component of derived type has an
+// allocatable, array pointer or polymorphic component, or a character
+// component that is not stored inline (see is_inline_character_struct_member).
+bool struct_has_owning_component(ASR::Struct_t* struct_type);
 
 // Whether a function result of type `type`, declared by `struct_sym`, is one
 // that F2018 7.5.6.3 p5 finalizes after the statement that references the
@@ -249,9 +281,13 @@ static inline std::string extract_real_16_str(const char *s) {
 // Recover the pointer to the 16 binary128 bytes from an m_r payload. Inverse of
 // `real_constant_pack_r16`. Only valid for a kind=16 payload.
 static inline const uint8_t* real_constant_unpack_r16(double m_r) {
-    uintptr_t addr;
-    std::memcpy(&addr, &m_r, sizeof(addr));
-    return reinterpret_cast<const uint8_t*>(addr);
+    static_assert(sizeof(double) == sizeof(uint64_t),
+        "real_constant_unpack_r16 requires 64-bit double");
+    static_assert(sizeof(uintptr_t) <= sizeof(uint64_t),
+        "real_constant_unpack_r16 requires pointer width <= 64 bits");
+    uint64_t bits = 0;
+    std::memcpy(&bits, &m_r, sizeof(bits));
+    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(bits));
 }
 
 // Read the 16 raw bytes of a kind=16 RealConstant (binary128, little-endian).
@@ -265,9 +301,13 @@ static inline const uint8_t* real_constant_get_r16_bytes(
 // Pack 16 bytes into the m_r payload (compose the pointer-encoded double).
 // Used by the literal handler and by f_t when constructing kind=16 constants.
 static inline double real_constant_pack_r16(const uint8_t* bytes) {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(bytes);
-    double m_r;
-    std::memcpy(&m_r, &addr, sizeof(addr));
+    static_assert(sizeof(double) == sizeof(uint64_t),
+        "real_constant_pack_r16 requires 64-bit double");
+    static_assert(sizeof(uintptr_t) <= sizeof(uint64_t),
+        "real_constant_pack_r16 requires pointer width <= 64 bits");
+    uint64_t bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bytes));
+    double m_r = 0;
+    std::memcpy(&m_r, &bits, sizeof(m_r));
     return m_r;
 }
 
@@ -291,9 +331,13 @@ static inline ASR::expr_t* make_RealConstant_r16(Allocator& al,
 
 // --- real(10) value access ---------------------------------------------------
 static inline const uint8_t* real_constant_unpack_r10(double m_r) {
-    uintptr_t addr;
-    std::memcpy(&addr, &m_r, sizeof(addr));
-    return reinterpret_cast<const uint8_t*>(addr);
+    static_assert(sizeof(double) == sizeof(uint64_t),
+        "real_constant_unpack_r10 requires 64-bit double");
+    static_assert(sizeof(uintptr_t) <= sizeof(uint64_t),
+        "real_constant_unpack_r10 requires pointer width <= 64 bits");
+    uint64_t bits = 0;
+    std::memcpy(&bits, &m_r, sizeof(bits));
+    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(bits));
 }
 
 static inline const uint8_t* real_constant_get_r10_bytes(
@@ -309,9 +353,13 @@ static inline long double real_constant_get_r10(const ASR::RealConstant_t* c) {
 }
 
 static inline double real_constant_pack_r10(const uint8_t* bytes) {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(bytes);
-    double m_r;
-    std::memcpy(&m_r, &addr, sizeof(addr));
+    static_assert(sizeof(double) == sizeof(uint64_t),
+        "real_constant_pack_r10 requires 64-bit double");
+    static_assert(sizeof(uintptr_t) <= sizeof(uint64_t),
+        "real_constant_pack_r10 requires pointer width <= 64 bits");
+    uint64_t bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bytes));
+    double m_r = 0;
+    std::memcpy(&m_r, &bits, sizeof(m_r));
     return m_r;
 }
 
@@ -320,12 +368,61 @@ static inline double real_constant_pack_r10(const uint8_t* bytes) {
 constexpr size_t real10_value_size =
     std::numeric_limits<long double>::digits == 64 ? 10 : sizeof(long double);
 
+// Allocate zero-initialized arena storage for a host `long double`, copy its
+// value bytes (leaving any x87 padding bytes deterministic zero), and return
+// the pointer-encoded m_r payload for a kind=10 RealConstant.
+static inline double real_constant_alloc_pack_r10(Allocator& al, long double v) {
+    uint8_t* bytes = static_cast<uint8_t*>(al.alloc(sizeof(long double)));
+    std::memset(bytes, 0, sizeof(long double));
+    std::memcpy(bytes, &v, real10_value_size);
+    return real_constant_pack_r10(bytes);
+}
+
 static inline ASR::expr_t* make_RealConstant_r10(Allocator& al,
         const Location& loc, long double v, ASR::ttype_t* type) {
-    uint8_t* bytes = static_cast<uint8_t*>(al.alloc(sizeof(long double)));
-    std::memcpy(bytes, &v, sizeof(long double));
     return ASR::down_cast<ASR::expr_t>(ASR::make_RealConstant_t(
-        al, loc, real_constant_pack_r10(bytes), type));
+        al, loc, real_constant_alloc_pack_r10(al, v), type));
+}
+
+// --- integer(16) value access -----------------------------------------------
+// IntegerConstant_t.m_n is a 64-bit integer field whose interpretation depends
+// on the constant's kind:
+//   kind=1,2,4,8: m_n holds the signed integer value directly.
+//   kind=16:      m_n packs a pointer to 16 arena-allocated bytes storing the
+//                 little-endian two's-complement 128-bit integer (`lf_int128`).
+//                 Reading m_n directly as an integer for kind=16 is invalid.
+
+static inline const uint8_t* int128_constant_unpack(int64_t m_n) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &m_n, sizeof(bits));
+    return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(bits));
+}
+
+static inline int64_t int128_constant_pack(const uint8_t* bytes) {
+    uint64_t bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bytes));
+    int64_t m_n = 0;
+    std::memcpy(&m_n, &bits, sizeof(m_n));
+    return m_n;
+}
+
+static inline const uint8_t* int128_constant_get_bytes(
+        const ASR::IntegerConstant_t* c) {
+    return int128_constant_unpack(c->m_n);
+}
+
+static inline lf_int128 int128_constant_get(const ASR::IntegerConstant_t* c) {
+    lf_int128 v;
+    std::memcpy(v.bytes, int128_constant_get_bytes(c), 16);
+    return v;
+}
+
+static inline ASR::expr_t* make_IntegerConstant_i16(Allocator& al,
+        const Location& loc, lf_int128 v, ASR::ttype_t* type,
+        ASR::integerbozType boz = ASR::integerbozType::Decimal) {
+    uint8_t* bytes = static_cast<uint8_t*>(al.alloc(16));
+    std::memcpy(bytes, v.bytes, 16);
+    return ASR::down_cast<ASR::expr_t>(ASR::make_IntegerConstant_t(
+        al, loc, int128_constant_pack(bytes), type, boz));
 }
 
 // ----------------------------------------------------------------------------
@@ -367,6 +464,22 @@ static inline ASR::FunctionType_t* get_FunctionType(const ASR::Function_t* x) {
 
 static inline ASR::FunctionType_t* get_FunctionType(const ASR::Function_t& x) {
     return ASR::down_cast<ASR::FunctionType_t>(x.m_function_signature);
+}
+
+// The code of a procedure that another translation unit defines, such as
+// one of a module loaded from its module file under separate compilation, is
+// generated there, together with the helpers its body calls. A code
+// generator that only declares it here sets
+// `PassOptions::skip_bodies_defined_elsewhere`. Such a procedure is an
+// Interface, or has the ExternalUndefined ABI. A module loaded from its
+// module file marks a bind(c) procedure as an Interface, keeping its BindC
+// ABI for its C name (SymbolTable::mark_all_variables_external), so its body
+// is still in the ASR but is not compiled here either.
+static inline bool is_defined_elsewhere(const ASR::Function_t& x) {
+    ASR::FunctionType_t* type = get_FunctionType(x);
+    return type->m_deftype == ASR::deftypeType::Interface
+        || (type->m_abi == ASR::abiType::ExternalUndefined
+            && type->m_deftype == ASR::deftypeType::Implementation);
 }
 
 // The execution space a function runs in. Host runs on the CPU only, Device
@@ -551,6 +664,20 @@ static inline ASR::expr_t* get_past_array_physical_cast(ASR::expr_t* x) {
     return get_past_array_physical_cast(ASR::down_cast<ASR::ArrayPhysicalCast_t>(x)->m_arg);
 }
 
+// `x` past any ArrayPhysicalCast and StringPhysicalCast, which change only
+// how the value is represented.
+static inline ASR::expr_t* get_past_physical_casts(ASR::expr_t* x) {
+    if( ASR::is_a<ASR::ArrayPhysicalCast_t>(*x) ) {
+        return get_past_physical_casts(
+            ASR::down_cast<ASR::ArrayPhysicalCast_t>(x)->m_arg);
+    }
+    if( ASR::is_a<ASR::StringPhysicalCast_t>(*x) ) {
+        return get_past_physical_casts(
+            ASR::down_cast<ASR::StringPhysicalCast_t>(x)->m_arg);
+    }
+    return x;
+}
+
 static inline ASR::expr_t* get_past_array_broadcast(ASR::expr_t* x) {
     if( !ASR::is_a<ASR::ArrayBroadcast_t>(*x) ) {
         return x;
@@ -583,6 +710,36 @@ static inline ASR::ttype_t* type_get_past_allocatable_pointer(ASR::ttype_t* f) {
 
 int extract_kind_from_ttype_t(const ASR::ttype_t* type);
 
+// The target-independent kind type parameter values that this implementation
+// supports for an intrinsic numeric or logical type, in increasing order:
+// integer 1, 2, 4, 8 and 16; logical 1, 2, 4 and 8; real and complex 4, 8 and 16.
+// Kind 10 (C_LONG_DOUBLE / x87 extended precision) is target-dependent and
+// handled separately via get_supported_real_kinds(). For character, kind 1.
+// Other types have none.
+static inline const std::vector<int64_t> &supported_kinds(ASR::ttypeType type) {
+    static const std::vector<int64_t> integer_kinds = {1, 2, 4, 8, 16};
+    static const std::vector<int64_t> logical_kinds = {1, 2, 4, 8};
+    static const std::vector<int64_t> real_kinds = {4, 8, 16};
+    static const std::vector<int64_t> complex_kinds = {4, 8, 16};
+    static const std::vector<int64_t> character_kinds = {1};
+    static const std::vector<int64_t> none;
+    switch (type) {
+        case ASR::ttypeType::Integer: return integer_kinds;
+        case ASR::ttypeType::Logical: return logical_kinds;
+        case ASR::ttypeType::Real: return real_kinds;
+        case ASR::ttypeType::Complex: return complex_kinds;
+        case ASR::ttypeType::String: return character_kinds;
+        default: return none;
+    }
+}
+
+static inline bool is_supported_kind(ASR::ttypeType type, int64_t kind) {
+    for (int64_t supported : supported_kinds(type)) {
+        if (supported == kind) return true;
+    }
+    return false;
+}
+
 // Kind-aware RealConstant constructor from a `double`. For kind 4/8 the value
 // is stored directly; for kind=16 the double is widened to binary128 and the
 // pointer-encoded payload is produced via make_RealConstant_r16. This is the
@@ -592,11 +749,50 @@ static inline ASR::expr_t* make_RealConstant_util(Allocator& al,
         const Location& loc, double value, ASR::ttype_t* type) {
     int k = extract_kind_from_ttype_t(type);
     if (k == 16) {
-        return make_RealConstant_r16(al, loc, lf_f128_from_double(value), type);
+        return make_RealConstant_r16(al, loc, _lfortran_f128_from_double(value), type);
     } else if (k == 10) {
         return make_RealConstant_r10(al, loc, (long double)value, type);
     }
     return ASR::down_cast<ASR::expr_t>(ASR::make_RealConstant_t(al, loc, value, type));
+}
+
+static inline ASR::expr_t* make_IntegerConstant_util(Allocator& al,
+        const Location& loc, int64_t v, ASR::ttype_t* type,
+        ASR::integerbozType boz = ASR::integerbozType::Decimal) {
+    if (extract_kind_from_ttype_t(type) == 16) {
+        return make_IntegerConstant_i16(al, loc, lf_i128_from_i64(v), type, boz);
+    }
+    return ASR::down_cast<ASR::expr_t>(ASR::make_IntegerConstant_t(
+        al, loc, v, type, boz));
+}
+
+static inline lf_int128 extract_int128_value(const ASR::expr_t* e) {
+    const ASR::IntegerConstant_t* c = ASR::down_cast<ASR::IntegerConstant_t>(e);
+    if (extract_kind_from_ttype_t(c->m_type) == 16) {
+        return int128_constant_get(c);
+    }
+    if (c->m_intboz_type != ASR::integerbozType::Decimal) {
+        return lf_i128_from_u64(static_cast<uint64_t>(c->m_n));
+    }
+    return lf_i128_from_i64(c->m_n);
+}
+
+static inline bool extract_int64_from_constant(const ASR::expr_t* e, int64_t& out) {
+    if (!e || !ASR::is_a<ASR::IntegerConstant_t>(*e)) {
+        return false;
+    }
+    const ASR::IntegerConstant_t* c = ASR::down_cast<ASR::IntegerConstant_t>(e);
+    if (extract_kind_from_ttype_t(c->m_type) == 16) {
+        lf_int128 v = int128_constant_get(c);
+        int64_t lo = lf_i128_to_i64(v);
+        if (!lf_i128_eq(v, lf_i128_from_i64(lo))) {
+            return false;
+        }
+        out = lo;
+        return true;
+    }
+    out = c->m_n;
+    return true;
 }
 
 // Value of a RealConstant as a host double, whatever its kind. Lossy for
@@ -605,7 +801,7 @@ static inline ASR::expr_t* make_RealConstant_util(Allocator& al,
 static inline double real_constant_get_double(const ASR::RealConstant_t* c) {
     int k = extract_kind_from_ttype_t(c->m_type);
     if (k == 16) {
-        return lf_f128_to_double(real_constant_get_r16(c));
+        return _lfortran_f128_to_double(real_constant_get_r16(c));
     } else if (k == 10) {
         return static_cast<double>(real_constant_get_r10(c));
     }
@@ -654,7 +850,7 @@ static inline ASR::expr_t* make_RealConstant_from_r10(Allocator& al,
     if (kind == 10) {
         return make_RealConstant_r10(al, loc, v, type);
     } else if (kind == 16) {
-        return make_RealConstant_r16(al, loc, lf_f128_from_long_double(v), type);
+        return make_RealConstant_r16(al, loc, _lfortran_f128_from_long_double(v), type);
     }
     return make_RealConstant_util(al, loc, real10_to_kind_double(v, kind), type);
 }
@@ -668,9 +864,9 @@ static inline ASR::expr_t* make_RealConstant_from_r16(Allocator& al,
     if (kind == 16) {
         return make_RealConstant_r16(al, loc, v, type);
     } else if (kind == 10) {
-        return make_RealConstant_r10(al, loc, lf_f128_to_long_double(v), type);
+        return make_RealConstant_r10(al, loc, _lfortran_f128_to_long_double(v), type);
     }
-    return make_RealConstant_util(al, loc, lf_f128_to_double(v), type);
+    return make_RealConstant_util(al, loc, _lfortran_f128_to_double(v), type);
 }
 
 // 2**n as a binary128 value for n in [-16494, 16383] (down to the smallest
@@ -695,12 +891,12 @@ static inline void real16_frexp(lf_float128 v, lf_float128& f, int& e) {
     int biased = real16_biased_exponent(v);
     int extra = 0;
     if (biased == 0) {
-        v = lf_f128_mul(v, real16_pow2(112));
+        v = _lfortran_f128_mul(v, real16_pow2(112));
         biased = real16_biased_exponent(v);
         extra = 112;
     }
     e = biased - 16382 - extra;
-    f = lf_f128_mul(v, real16_pow2(-(e + extra)));
+    f = _lfortran_f128_mul(v, real16_pow2(-(e + extra)));
 }
 
 // The adjacent representable binary128 value of a finite `v` in the direction
@@ -732,12 +928,12 @@ static inline lf_float128 real16_round_half_away(lf_float128 v) {
     if (!real16_is_finite(v)) {
         return v;
     }
-    lf_float128 a = lf_f128_abs(v);
-    lf_float128 f = lf_f128_floor(a);
-    if (lf_f128_cmp(lf_f128_sub(a, f), lf_f128_from_double(0.5)) >= 0) {
-        f = lf_f128_add(f, lf_f128_from_int64(1));
+    lf_float128 a = _lfortran_f128_abs(v);
+    lf_float128 f = _lfortran_f128_floor(a);
+    if (_lfortran_f128_cmp(_lfortran_f128_sub(a, f), _lfortran_f128_from_double(0.5)) >= 0) {
+        f = _lfortran_f128_add(f, _lfortran_f128_from_int64(1));
     }
-    return lf_f128_signbit(v) ? lf_f128_neg(f) : f;
+    return _lfortran_f128_signbit(v) ? _lfortran_f128_neg(f) : f;
 }
 
 // Exact conversion of an integral real(10) value (host long double) to
@@ -765,20 +961,20 @@ static inline bool real16_integral_to_int64(lf_float128 v, int64_t& out) {
     if (!real16_is_finite(v)) {
         return false;
     }
-    lf_float128 a = lf_f128_abs(v);
-    if (lf_f128_cmp(a, real16_pow2(63)) >= 0) {
-        if (lf_f128_cmp(v, lf_f128_neg(real16_pow2(63))) == 0) {
+    lf_float128 a = _lfortran_f128_abs(v);
+    if (_lfortran_f128_cmp(a, real16_pow2(63)) >= 0) {
+        if (_lfortran_f128_cmp(v, _lfortran_f128_neg(real16_pow2(63))) == 0) {
             out = std::numeric_limits<int64_t>::min();
             return true;
         }
         return false;
     }
     lf_float128 two32 = real16_pow2(32);
-    lf_float128 hi = lf_f128_floor(lf_f128_div(a, two32));
-    lf_float128 lo = lf_f128_sub(a, lf_f128_mul(hi, two32));
-    uint64_t magnitude = (static_cast<uint64_t>(lf_f128_to_double(hi)) << 32)
-        | static_cast<uint64_t>(lf_f128_to_double(lo));
-    out = lf_f128_signbit(v) ? -static_cast<int64_t>(magnitude)
+    lf_float128 hi = _lfortran_f128_floor(_lfortran_f128_div(a, two32));
+    lf_float128 lo = _lfortran_f128_sub(a, _lfortran_f128_mul(hi, two32));
+    uint64_t magnitude = (static_cast<uint64_t>(_lfortran_f128_to_double(hi)) << 32)
+        | static_cast<uint64_t>(_lfortran_f128_to_double(lo));
+    out = _lfortran_f128_signbit(v) ? -static_cast<int64_t>(magnitude)
                              : static_cast<int64_t>(magnitude);
     return true;
 }
@@ -870,8 +1066,8 @@ static inline lf_float128 real16_fmod(const lf_float128& a, const lf_float128& b
         result.bytes[14] = static_cast<uint8_t>(biased & 0xff);
         result.bytes[15] = static_cast<uint8_t>(biased >> 8);
     }
-    if (lf_f128_signbit(a)) {
-        result = lf_f128_neg(result);
+    if (_lfortran_f128_signbit(a)) {
+        result = _lfortran_f128_neg(result);
     }
     return result;
 }
@@ -899,14 +1095,14 @@ static inline lf_float128 complex_constant_part_r16(double part) {
 // kind=16.
 static inline double complex_constant_re(const ASR::ComplexConstant_t* c) {
     return complex_constant_is_r16(c) ?
-        lf_f128_to_double(complex_constant_part_r16(c->m_re)) : c->m_re;
+        _lfortran_f128_to_double(complex_constant_part_r16(c->m_re)) : c->m_re;
 }
 
 // The imaginary part of a ComplexConstant of any kind, rounded to a double for
 // kind=16.
 static inline double complex_constant_im(const ASR::ComplexConstant_t* c) {
     return complex_constant_is_r16(c) ?
-        lf_f128_to_double(complex_constant_part_r16(c->m_im)) : c->m_im;
+        _lfortran_f128_to_double(complex_constant_part_r16(c->m_im)) : c->m_im;
 }
 
 // The binary128 real part of a kind=16 ComplexConstant.
@@ -1014,14 +1210,14 @@ template <> struct ExtendedReal<lf_float128> {
             lf_float128 re, lf_float128 im, ASR::ttype_t* type) {
         return make_ComplexConstant_r16(al, loc, re, im, type);
     }
-    static lf_float128 from_double(double d) { return lf_f128_from_double(d); }
-    static lf_float128 add(lf_float128 a, lf_float128 b) { return lf_f128_add(a, b); }
-    static lf_float128 sub(lf_float128 a, lf_float128 b) { return lf_f128_sub(a, b); }
-    static lf_float128 mul(lf_float128 a, lf_float128 b) { return lf_f128_mul(a, b); }
-    static lf_float128 neg(lf_float128 a) { return lf_f128_neg(a); }
-    static bool isnan(lf_float128 a) { return lf_f128_isnan(a); }
-    static bool eq(lf_float128 a, lf_float128 b) { return lf_f128_eq(a, b); }
-    static int cmp(lf_float128 a, lf_float128 b) { return lf_f128_cmp(a, b); }
+    static lf_float128 from_double(double d) { return _lfortran_f128_from_double(d); }
+    static lf_float128 add(lf_float128 a, lf_float128 b) { return _lfortran_f128_add(a, b); }
+    static lf_float128 sub(lf_float128 a, lf_float128 b) { return _lfortran_f128_sub(a, b); }
+    static lf_float128 mul(lf_float128 a, lf_float128 b) { return _lfortran_f128_mul(a, b); }
+    static lf_float128 neg(lf_float128 a) { return _lfortran_f128_neg(a); }
+    static bool isnan(lf_float128 a) { return _lfortran_f128_isnan(a); }
+    static bool eq(lf_float128 a, lf_float128 b) { return _lfortran_f128_eq(a, b); }
+    static int cmp(lf_float128 a, lf_float128 b) { return _lfortran_f128_cmp(a, b); }
 };
 
 // Whether `value` is a kind=16 ComplexConstant; if so, `c` is set to its
@@ -1088,13 +1284,14 @@ static inline ASR::expr_t* make_ComplexConstant_r10(Allocator& al,
 static inline ASR::asr_t* make_ComplexConstant_util(Allocator& al,
         const Location& loc, double re, double im, ASR::ttype_t* type) {
     if (extract_kind_from_ttype_t(type) == 16) {
-        return &make_ComplexConstant_r16(al, loc, lf_f128_from_double(re),
-            lf_f128_from_double(im), type)->base;
+        return &make_ComplexConstant_r16(al, loc, _lfortran_f128_from_double(re),
+            _lfortran_f128_from_double(im), type)->base;
     }
     return ASR::make_ComplexConstant_t(al, loc, re, im, type);
 }
 
-void set_kind_to_ttype_t(ASR::ttype_t* type, int kind);
+// The type `type` with the kind of its element type replaced by `kind`.
+ASR::ttype_t* type_with_kind(Allocator &al, ASR::ttype_t* type, int kind);
 
 ASR::Variable_t* expr_to_variable_or_null(ASR::expr_t* expr);
 
@@ -1646,12 +1843,10 @@ static inline bool is_value_constant(ASR::expr_t *a_value, int64_t& const_value)
         return false;
     }
     if (ASR::is_a<ASR::IntegerConstant_t>(*a_value)) {
-        ASR::IntegerConstant_t* const_int = ASR::down_cast<ASR::IntegerConstant_t>(a_value);
-        const_value = const_int->m_n;
+        return extract_int64_from_constant(a_value, const_value);
     } else {
         return false;
     }
-    return true;
 }
 
 static inline bool is_value_constant(ASR::expr_t *a_value, bool& const_value) {
@@ -1794,6 +1989,27 @@ static inline bool extract_value(ASR::expr_t* value_expr, T& value) { // Returns
     switch( value_expr->type ) {
         case ASR::exprType::IntegerConstant: {
             ASR::IntegerConstant_t* const_int = ASR::down_cast<ASR::IntegerConstant_t>(value_expr);
+            if (ASRUtils::extract_kind_from_ttype_t(const_int->m_type) == 16) {
+                if constexpr (std::is_integral<T>::value && !std::is_same<T, bool>::value) {
+                    int64_t val = 0;
+                    if (!extract_int64_from_constant(value_expr, val)) {
+                        return false;
+                    }
+                    if constexpr (sizeof(T) < sizeof(int64_t)) {
+                        if (val < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+                            val > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+                            return false;
+                        }
+                    } else if constexpr (std::is_unsigned<T>::value) {
+                        if (val < 0) {
+                            return false;
+                        }
+                    }
+                    value = static_cast<T>(val);
+                    break;
+                }
+                return false;
+            }
             value = (T) const_int->m_n;
             break;
         }
@@ -2202,6 +2418,23 @@ bool is_string_dummy_with_hidden_length(
 bool is_string_dummy_with_hidden_length(
         const ASR::Function_t &fn, ASR::expr_t *x);
 
+// True if dummy `v` of a BIND(C) procedure of type `ft` is an assumed-length
+// character scalar (`character(len=*)`, not VALUE), a deferred-length
+// allocatable or pointer character scalar (`character(len=:)`) or an
+// assumed-length character array of explicit shape or assumed size
+// (`character(len=*) :: s(n)`, `s(*)`). Such a dummy corresponds to a C
+// descriptor (F2018 18.3.6): a pointer to a CFI_cdesc_t of the dummy's rank
+// whose base_addr is the characters (null if unallocated or disassociated),
+// elem_len the length in bytes of one element and attribute
+// CFI_attribute_other, CFI_attribute_allocatable or CFI_attribute_pointer.
+// An array's descriptor describes the dummy: it is contiguous, with lower
+// bounds 0 and, if assumed-size, -1 as its last extent. Its characters are
+// DescriptorString; the body uses an array as one string descriptor over
+// its contiguous characters, like any explicit-shape or assumed-size
+// character array dummy.
+bool is_bindc_string_dummy_with_descriptor(
+        const ASR::FunctionType_t &ft, const ASR::Variable_t &v);
+
 // True if a procedure of type `a` can be used where type `b` is expected
 // without a FunctionPointerCast: both are opaque or both are explicit, with
 // the same arguments, result and abi. Unlike `types_equal`, an opaque type is
@@ -2225,7 +2458,8 @@ ASR::Module_t* load_module(Allocator &al, SymbolTable *symtab,
                             const std::function<void (const std::string &, const Location &)> err,
                             LCompilers::LocationManager &lm,
                             bool generate_object_code = false,
-                            bool load_submodules = false);
+                            bool load_submodules = false,
+                            bool prefer_runtime_dir = false);
 
 void load_dependent_submodules(Allocator &al, SymbolTable *symtab,
                                ASR::Module_t* mod, const Location &loc,
@@ -2235,10 +2469,17 @@ void load_dependent_submodules(Allocator &al, SymbolTable *symtab,
                                const std::function<void (const std::string &, const Location &)> err,
                                LCompilers::LocationManager &lm);
 
+std::vector<std::filesystem::path> get_mod_files_dirs(
+    const LCompilers::PassOptions &pass_options);
+
 Result<ASR::TranslationUnit_t*, ErrorMessage> find_and_load_module(Allocator &al, const std::string &msym,
                                                 SymbolTable &symtab, bool intrinsic,
                                                 LCompilers::PassOptions& pass_options,
-                                                LCompilers::LocationManager &lm);
+                                                LCompilers::LocationManager &lm,
+                                                bool prefer_runtime_dir = false);
+
+// Whether find_and_load_module finds a modfile of the module `msym`.
+bool modfile_exists(const std::string &msym, const LCompilers::PassOptions &pass_options);
 
 Result<std::vector<ASR::TranslationUnit_t*>, ErrorMessage> find_and_load_submodules(Allocator &al, const std::string &msym,
                                                             SymbolTable &symtab,
@@ -2303,19 +2544,35 @@ ASR::asr_t* getStructInstanceMember_t(Allocator& al, const Location& loc,
                             ASR::asr_t* v_var, ASR::symbol_t *v,
                             ASR::symbol_t* member, SymbolTable* current_scope);
 
+// F2023 15.5.5.2p4: a reference to a generic identifier that matches none of
+// the specifics of `generic`, the entity `name` of the scoping unit that
+// declares it, is resolved with the generic `name` of the host of that
+// scoping unit, if the host's generic is of the same kind (a generic
+// procedure or an operator) and agrees with the reference on being a
+// function (`is_function`) or a subroutine. Returns that generic of the
+// host, or nullptr. A generic bound to a type has no host.
+ASR::symbol_t* host_generic(ASR::symbol_t* generic, const std::string &name,
+    bool is_function);
+
+// The intrinsic operator `intrinsic_op_name` is looked up in `curr_scope`,
+// or is `generic` if given.
 bool use_overloaded(ASR::expr_t* left, ASR::expr_t* right,
                     ASR::binopType op, std::string& intrinsic_op_name,
                     SymbolTable* curr_scope, ASR::asr_t*& asr,
                     Allocator &al, const Location& loc,
                     SetChar& current_function_dependencies,
                     SetChar& current_module_dependencies,
-                    const std::function<void (const std::string &, const Location &)> err);
+                    const std::function<void (const std::string &, const Location &)> err,
+                    ASR::symbol_t* generic=nullptr);
 
+// The operator `op_name` is looked up in `curr_scope` (or the type of
+// `operand`), or is `generic` if given.
 bool use_overloaded_unary_op(ASR::expr_t* operand, const std::string& op_name,
     SymbolTable* curr_scope, ASR::asr_t*& asr, Allocator &al,
     const Location& loc, SetChar& current_function_dependencies,
     SetChar& current_module_dependencies,
-    const std::function<void (const std::string &, const Location &)> err);
+    const std::function<void (const std::string &, const Location &)> err,
+    ASR::symbol_t* generic=nullptr);
 
 bool is_op_overloaded(ASR::binopType op, std::string& intrinsic_op_name,
                       SymbolTable* curr_scope, ASR::Struct_t* left_struct=nullptr);
@@ -2326,7 +2583,8 @@ bool use_overloaded(ASR::expr_t* left, ASR::expr_t* right,
                     Allocator &al, const Location& loc,
                     SetChar& current_function_dependencies,
                     SetChar& current_module_dependencies,
-                    const std::function<void (const std::string &, const Location &)> err);
+                    const std::function<void (const std::string &, const Location &)> err,
+                    ASR::symbol_t* generic=nullptr);
 
 bool is_op_overloaded(ASR::cmpopType op, std::string& intrinsic_op_name,
                       SymbolTable* curr_scope, ASR::Struct_t *left_struct);
@@ -2337,17 +2595,21 @@ bool use_overloaded(ASR::expr_t* left, ASR::expr_t* right,
                     Allocator &al, const Location& loc,
                     SetChar& current_function_dependencies,
                     SetChar& current_module_dependencies,
-                    const std::function<void (const std::string &, const Location &)> err);
+                    const std::function<void (const std::string &, const Location &)> err,
+                    ASR::symbol_t* generic=nullptr);
 
 bool is_op_overloaded(ASR::logicalbinopType op, std::string& intrinsic_op_name,
                       SymbolTable* curr_scope, ASR::Struct_t* left_struct=nullptr);
 
+// The defined assignment is looked up in `curr_scope`, or is `generic` if
+// given.
 bool use_overloaded_assignment(ASR::expr_t* target, ASR::expr_t* value,
                                SymbolTable* curr_scope, ASR::asr_t*& asr,
                                Allocator &al, const Location& loc,
                                SetChar& current_function_dependencies,
                                SetChar& /*current_module_dependencies*/,
-                               const std::function<void (const std::string &, const Location &)> err);
+                               const std::function<void (const std::string &, const Location &)> err,
+                               ASR::symbol_t* generic=nullptr);
 
 bool use_overloaded_file_read_write(std::string &read_write, Vec<ASR::expr_t*> args,
                                SymbolTable* curr_scope, ASR::asr_t*& asr,
@@ -2506,6 +2768,41 @@ static inline bool is_fixed_size_array(ASR::ttype_t* type) {
     return ASRUtils::is_fixed_size_array(m_dims, n_dims);
 }
 
+// True when a local (non-allocatable, non-pointer) array temporary of type `t`
+// can safely use FixedSizeArray physical representation (compile-time constant
+// lower bounds and positive extents, non-character, non-class, non-SIMD).
+static inline bool can_be_fixed_size_local_array(ASR::ttype_t* t) {
+    if (!t || !ASR::is_a<ASR::Array_t>(*t)) {
+        return false;
+    }
+    ASR::Array_t* arr = ASR::down_cast<ASR::Array_t>(t);
+    if (arr->m_physical_type == ASR::array_physical_typeType::FixedSizeArray ||
+        arr->m_physical_type == ASR::array_physical_typeType::SIMDArray ||
+        arr->m_physical_type == ASR::array_physical_typeType::AssumedRankArray ||
+        arr->m_physical_type == ASR::array_physical_typeType::UnboundedPointerArray) {
+        return false;
+    }
+    if (ASRUtils::is_character(*arr->m_type) || ASRUtils::is_class_type(arr->m_type)) {
+        return false;
+    }
+    if (arr->n_dims == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < arr->n_dims; i++) {
+        int64_t val = 0;
+        if (!arr->m_dims[i].m_start ||
+            !ASRUtils::extract_value(ASRUtils::expr_value(arr->m_dims[i].m_start), val)) {
+            return false;
+        }
+        if (!arr->m_dims[i].m_length ||
+            !ASRUtils::extract_value(ASRUtils::expr_value(arr->m_dims[i].m_length), val) ||
+            val <= 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int64_t get_fixed_size_of_array(ASR::dimension_t* m_dims, size_t n_dims);
 
 int64_t get_fixed_size_of_ArraySection(ASR::ArraySection_t* x);
@@ -2534,6 +2831,10 @@ static inline std::pair<int64_t, int64_t> compute_struct_member_size_align(
 // Compute the byte size and alignment of an ASR type, matching the
 // LLVM struct layout rules used by LFortran's codegen on LP64 targets.
 // Returns {size_bytes, align_bytes}. Returns {-1, -1} on failure.
+// A derived type is laid out from its StructType alone, which omits inherited
+// components and does not say whether character components are stored
+// inline, so this assumes they are; use compute_struct_type_size_align or
+// get_expr_element_byte_size for the layout the backend generates.
 std::pair<int64_t, int64_t> compute_type_size_align(ASR::ttype_t* type);
 
     // Compute the LLVM layout for a declared derived type. StructType_t carries
@@ -2552,6 +2853,12 @@ std::pair<int64_t, int64_t> compute_type_size_align(ASR::ttype_t* type);
     int64_t get_struct_expr_byte_size(ASR::expr_t* expr);
 
 int64_t get_type_byte_size(ASR::ttype_t* type);
+
+// Byte size of one element of `expr` (of `expr` itself for a scalar), or -1
+// when it is not known at compile time. A derived type is laid out from its
+// declared type symbol (see get_struct_expr_byte_size): its type alone does
+// not say whether its character components are stored inline.
+int64_t get_expr_element_byte_size(ASR::expr_t* expr);
 
 inline int extract_n_dims_from_ttype(ASR::ttype_t *x) {
     ASR::dimension_t* m_dims_temp = nullptr;
@@ -2757,10 +3064,10 @@ public:
     bool found;
 
     ExprReferencesSymbolVisitor(ASR::symbol_t* sym) :
-        target_sym(sym), found(false) {}
+        target_sym(symbol_get_past_external(sym)), found(false) {}
 
     void visit_Var(const ASR::Var_t& x) {
-        if (x.m_v == target_sym) {
+        if (symbol_get_past_external(x.m_v) == target_sym) {
             found = true;
         }
     }
@@ -2826,6 +3133,26 @@ struct ImpliedDoExpansion {
 ImpliedDoExpansion expand_implied_do_loop(Allocator &al,
     ASR::ImpliedDoLoop_t* idl, Vec<ASR::expr_t*> &result);
 
+// Flattens one iteration's values of `idl` (expanding any constant-bound
+// nested implied-do loops that do not reuse an enclosing loop variable) into
+// `items` and returns whether every item can be stored in a temporary struct
+// (see `wrap_tuple_io_items` in the `implied_do_loops` pass).
+bool flatten_tuple_io_items(Allocator &al, ASR::ImpliedDoLoop_t* idl,
+    Vec<ASR::expr_t*> &items,
+    const std::vector<ASR::symbol_t*> &enclosing = {});
+
+// Whether the formatted output implied-do loop `idl` with values of different
+// types can be lowered by wrapping each iteration's values into a temporary
+// struct (see `wrap_tuple_io_items` in the `implied_do_loops` pass).
+bool can_wrap_tuple_io_items(Allocator &al, ASR::ImpliedDoLoop_t* idl,
+    std::vector<ASR::symbol_t*> enclosing = {});
+
+// Returns a copy of `expr`, a value of an implied-do loop with the variable
+// `var`, with every reference to `var` replaced by `value`, e.g. the value
+// of the variable in one iteration of the loop.
+ASR::expr_t* substitute_implied_do_loop_var(Allocator &al, ASR::expr_t* expr,
+    ASR::symbol_t* var, ASR::expr_t* value);
+
 // Whether an implied-do loop of the input/output list `values` contains
 // another one.
 static inline bool has_nested_implied_do_loop(ASR::expr_t** values, size_t n_values) {
@@ -2882,15 +3209,22 @@ class ReplaceFunctionParamWithArg: public ASR::BaseExprReplacer<ReplaceFunctionP
         ASR::BaseExprReplacer<ReplaceFunctionParamWithArg>::replace_ArraySize(x);
         if (current_expr && !ASRUtils::is_array(ASRUtils::expr_type(x->m_v))) {
             replacements.push_back({current_expr, *current_expr});
-            *current_expr = ASRUtils::EXPR(ASR::make_IntegerConstant_t(
-                al, x->base.base.loc, 1, x->m_type));
+            *current_expr = ASRUtils::make_IntegerConstant_util(
+                al, x->base.base.loc, 1, x->m_type);
         }
     }
 
     ASR::expr_t* replace_FunctionParam_with_arg(ASR::expr_t* t);
 
-    void replace_type(ASR::ttype_t* t);
+    // The type `t` with each FunctionParam in its lengths and bounds
+    // replaced by the corresponding argument.
+    ASR::ttype_t* replace_type(ASR::ttype_t* t);
 };
+
+// Returns true if `expr` contains an ArrayItem indexing a PointerArray or
+// UnboundedPointerArray whose type lacks the dimensions needed to compute the
+// element address in the caller.
+bool has_unbounded_pointer_array_item(ASR::expr_t* expr);
 
 bool is_dimension_dependent_only_on_arguments(ASR::dimension_t* m_dims, size_t n_dims, bool only_intent_in_args=false,
     bool allow_deferred_shape_members=false);
@@ -3037,6 +3371,10 @@ ASR::symbol_t* import_symbol(Allocator &al, ASR::symbol_t* sym,
         SymbolTable* scope, ASR::accessType access=ASR::accessType::Private,
         const std::string &name_prefix="", const std::string &name_suffix="");
 
+ASR::symbol_t* import_struct_instance_member(Allocator& al,
+                                                           ASR::symbol_t* struct_member,
+                                                           SymbolTable* scope);
+
 // The argument and result types of a procedure type can reference module
 // symbols named only where its interface is declared, for example the getter
 // of a use-associated explicit-shape bound. Imports them into `scope` (with
@@ -3052,8 +3390,15 @@ class ProcedureTypeImporter: public ASR::BaseExprReplacer<ProcedureTypeImporter>
     ASR::symbol_t* named(ASR::symbol_t* sym) {
         if (is_named_from(sym, scope)) return sym;
         needed = true;
-        return do_import ? import_symbol(al, sym, scope,
-            ASR::accessType::Private, "1_") : sym;
+        if (!do_import) return sym;
+        ASR::symbol_t* def = symbol_get_past_external(sym);
+        ASR::symbol_t* owner = def ? get_asr_owner(def) : nullptr;
+        if (owner && ASR::is_a<ASR::Struct_t>(*owner)) {
+            if (ASR::symbol_t* imported = import_struct_instance_member(al, sym, scope)) {
+                return imported;
+            }
+        }
+        return import_symbol(al, sym, scope, ASR::accessType::Private, "1_");
     }
 
 public:
@@ -3090,7 +3435,9 @@ ASR::ttype_t* import_procedure_type(Allocator &al,
 ASR::symbol_t* import_type_declaration(Allocator &al,
         ASR::symbol_t* type_declaration, SymbolTable* scope);
 
-void set_cptr_type_declaration(ASR::ttype_t* type,
+// `type` with an unspecified CPtr made a c_ptr or c_funptr, as named by
+// `type_declaration`.
+ASR::ttype_t* set_cptr_type_declaration(Allocator& al, ASR::ttype_t* type,
         ASR::symbol_t* type_declaration);
 
 ASR::asr_t* make_Variable_t_util(Allocator &al, const Location &a_loc,
@@ -3116,6 +3463,35 @@ ASR::ttype_t* make_StructType_t_util(Allocator& al,
                                                  Location loc,
                                                  ASR::symbol_t* derived_type_sym,
                                                  bool is_cstruct);
+
+static inline ASR::Struct_t* get_struct_parent(ASR::Struct_t* s) {
+    if (!s->m_parent) return nullptr;
+    ASR::symbol_t* p = symbol_get_past_external(s->m_parent);
+    return ASR::is_a<ASR::Struct_t>(*p) ? ASR::down_cast<ASR::Struct_t>(p) : nullptr;
+}
+
+// The type `s` was declared as, before its kind type parameters were given
+// values: the template a kind specialization was made from, or `s` itself.
+static inline ASR::Struct_t* get_kind_template(ASR::Struct_t* s) {
+    if (!s->m_kind_template) return s;
+    ASR::symbol_t* t = symbol_get_past_external(s->m_kind_template);
+    return ASR::is_a<ASR::Struct_t>(*t) ? ASR::down_cast<ASR::Struct_t>(t) : s;
+}
+
+// Whether `a` and `b` are the same type when kind type parameters are not
+// considered, as by SAME_TYPE_AS (16.9.183).
+static inline bool same_type_ignoring_kinds(ASR::Struct_t* a, ASR::Struct_t* b) {
+    return a == b || get_kind_template(a) == get_kind_template(b);
+}
+
+// Whether `a` is an extension of `mold` (or of the same type) when kind type
+// parameters are not considered, as by EXTENDS_TYPE_OF (16.9.80).
+static inline bool extends_type_ignoring_kinds(ASR::Struct_t* a, ASR::Struct_t* mold) {
+    for (ASR::Struct_t* t = a; t; t = get_struct_parent(t)) {
+        if (same_type_ignoring_kinds(t, mold)) return true;
+    }
+    return false;
+}
 
 // The type of an instance of the derived type `struct_sym`, which is not
 // polymorphic (`asr.verify.struct.signature_is_instance_type`).
@@ -3149,15 +3525,72 @@ bool is_aggregate_type(ASR::ttype_t* asr_type);
 
 ASR::dimension_t* duplicate_dimensions(Allocator& al, ASR::dimension_t* m_dims, size_t n_dims);
 
-// Fortran array-valued complex part designators (%re, %im) have default
-// lower bound 1; preserve each dimension's length from the base array.
-Vec<ASR::dimension_t> make_complex_dimensions_bounds(Allocator& al,
+// A copy of `m_dims` with every lower bound 1 and the same lengths, for an
+// array that is not a whole array, such as `z%re` or `pts%x`.
+Vec<ASR::dimension_t> make_dimensions_with_lower_bounds_one(Allocator& al,
         const Location &loc, ASR::dimension_t* m_dims, int n_dims);
 
 ASR::ttype_t* duplicate_type(Allocator& al, const ASR::ttype_t* t,
     Vec<ASR::dimension_t>* dims=nullptr,
     ASR::array_physical_typeType physical_type=ASR::array_physical_typeType::DescriptorArray,
     bool override_physical_type=false);
+
+// A copy of the array `dims`, not of the expressions in it, for a node that
+// takes the dimensions of a type: the array of a type may be shared, and a
+// pass may replace the bounds of the node.
+static inline ASR::dimension_t* dimensions_copy(Allocator& al,
+        const ASR::dimension_t* dims, size_t n_dims) {
+    if (dims == nullptr) return nullptr;
+    ASR::dimension_t* copy = al.allocate<ASR::dimension_t>(n_dims);
+    std::copy(dims, dims + n_dims, copy);
+    return copy;
+}
+
+// The type `t` in which the outermost node of type `T`, looking through
+// Pointer, Allocatable and Array, is replaced by a copy that `change`
+// modifies. Types are shared, so this is how a field of one is set.
+template <typename T, typename F>
+ASR::ttype_t* with_changed(Allocator &al, ASR::ttype_t *t, F change) {
+    if (ASR::is_a<T>(*t)) {
+        T *c = ASR::down_cast<T>(ASR::ttype_mutable_copy(al, t));
+        change(*c);
+        return ASR::intern_ttype_node(al, &c->base);
+    }
+    const Location &loc = t->base.loc;
+    switch (t->type) {
+        case ASR::ttypeType::Pointer:
+            return ASRUtils::TYPE(ASR::make_Pointer_t(al, loc, with_changed<T>(al,
+                ASR::down_cast<ASR::Pointer_t>(t)->m_type, change)));
+        case ASR::ttypeType::Allocatable:
+            return ASRUtils::TYPE(ASR::make_Allocatable_t(al, loc, with_changed<T>(al,
+                ASR::down_cast<ASR::Allocatable_t>(t)->m_type, change)));
+        case ASR::ttypeType::Array: {
+            ASR::Array_t *a = ASR::down_cast<ASR::Array_t>(t);
+            // The new type may not be interned, and then it must not share
+            // the dimensions array of the interned `t`.
+            return ASRUtils::TYPE(ASR::make_Array_t(al, loc,
+                with_changed<T>(al, a->m_type, change),
+                dimensions_copy(al, a->m_dims, a->n_dims), a->n_dims,
+                a->m_physical_type, a->m_memory_space));
+        }
+        default:
+            throw LCompilersException("with_changed: the type has no such node");
+    }
+}
+
+// Like duplicate_type(), but no node of the copy is interned, so the caller
+// may set its fields. The copy is never shared with another type.
+ASR::ttype_t* duplicate_type_mutable(Allocator& al, const ASR::ttype_t* t,
+    Vec<ASR::dimension_t>* dims=nullptr,
+    ASR::array_physical_typeType physical_type=ASR::array_physical_typeType::DescriptorArray,
+    bool override_physical_type=false);
+
+// Gives `v` a copy of its type that no other type shares, for code that
+// then changes the type in place, and returns it.
+static inline ASR::ttype_t* own_type(Allocator& al, ASR::Variable_t* v) {
+    v->m_type = duplicate_type_mutable(al, v->m_type);
+    return v->m_type;
+}
 
 
 /*
@@ -3206,7 +3639,7 @@ class FuncParamToArgReplacer : public ASR::BaseExprReplacer<FuncParamToArgReplac
 };
 void set_absent_optional_arguments_to_null(
     Vec<ASR::call_arg_t>& args, ASR::Function_t* func, Allocator& al,
-    ASR::expr_t* dt=nullptr, bool nopass = false);
+    ASR::expr_t* dt=nullptr, bool nopass = false, size_t pass_index = 0);
 
 // Check if the passed ttype node is character type node of
 // physical type `DescriptorString`.
@@ -3334,7 +3767,8 @@ inline std::string remove_trailing_white_spaces(std::string str) {
 
 bool is_same_type_pointer(ASR::ttype_t* source, ASR::ttype_t* dest);
 
-int extract_kind_str(char* m_n, char *&kind_str);
+int extract_kind_str(char* m_n, char *&kind_str, int default_kind = 4,
+        int double_kind = 8);
 
 // True if `v` is a deferred constant, i.e. a named constant that is a
 // deferred argument of a template, templated procedure or requirement. The
@@ -3418,9 +3852,16 @@ inline int extract_kind(ASR::expr_t* kind_expr, const Location& loc, diag::Diagn
                         report_valueless_kind_parameter<SemanticAbort>(
                             kind_variable, loc, diag);
                     }
+                    int64_t kv = 0;
+                    if (!extract_int64_from_constant(kind_variable->m_value, kv)) {
+                        diag.add(diag::Diagnostic(
+                            "kind value is out of range for an integer kind parameter",
+                            diag::Level::Error, diag::Stage::Semantic, {
+                                diag::Label("", {loc})}));
+                        throw SemanticAbort();
+                    }
                     return constant_value_to_int<SemanticAbort>(
-                        ASR::down_cast<ASR::IntegerConstant_t>(kind_variable->m_value)->m_n,
-                        "kind value", loc, diag);
+                        kv, "kind value", loc, diag);
                 } else {
                     diag.add(diag::Diagnostic(
                         "Integer variable required. " + std::string(kind_variable->m_name) +
@@ -3443,9 +3884,16 @@ inline int extract_kind(ASR::expr_t* kind_expr, const Location& loc, diag::Diagn
                 ASR::down_cast<ASR::IntrinsicElementalFunction_t>(kind_expr);
             if ( kind_isf->m_value &&
                     ASR::is_a<ASR::IntegerConstant_t>(*kind_isf->m_value) ) {
+                int64_t kv = 0;
+                if (!extract_int64_from_constant(kind_isf->m_value, kv)) {
+                    diag.add(diag::Diagnostic(
+                        "kind value is out of range for an integer kind parameter",
+                        diag::Level::Error, diag::Stage::Semantic, {
+                            diag::Label("", {loc})}));
+                    throw SemanticAbort();
+                }
                 return constant_value_to_int<SemanticAbort>(
-                    ASR::down_cast<ASR::IntegerConstant_t>(kind_isf->m_value)->m_n,
-                    "kind value", loc, diag);
+                    kv, "kind value", loc, diag);
             } else {
                 diag.add(diag::Diagnostic(
                     "Only Integer literals or expressions which "
@@ -3460,9 +3908,16 @@ inline int extract_kind(ASR::expr_t* kind_expr, const Location& loc, diag::Diagn
             ASR::TypeInquiry_t* kind_ti =
                 ASR::down_cast<ASR::TypeInquiry_t>(kind_expr);
             if (kind_ti->m_value) {
+                int64_t kv = 0;
+                if (!extract_int64_from_constant(kind_ti->m_value, kv)) {
+                    diag.add(diag::Diagnostic(
+                        "kind value is out of range for an integer kind parameter",
+                        diag::Level::Error, diag::Stage::Semantic, {
+                            diag::Label("", {loc})}));
+                    throw SemanticAbort();
+                }
                 return constant_value_to_int<SemanticAbort>(
-                    ASR::down_cast<ASR::IntegerConstant_t>(kind_ti->m_value)->m_n,
-                    "kind value", loc, diag);
+                    kv, "kind value", loc, diag);
             } else {
                 diag.add(diag::Diagnostic(
                     "Only Integer literals or expressions which "
@@ -3473,12 +3928,37 @@ inline int extract_kind(ASR::expr_t* kind_expr, const Location& loc, diag::Diagn
             }
             break;
         }
+        // allow an element of a named constant array (e.g. 'real_kinds(3)')
+        case ASR::exprType::ArrayItem: {
+            ASR::expr_t* kind_value = ASR::down_cast<ASR::ArrayItem_t>(
+                kind_expr)->m_value;
+            if (kind_value &&
+                    ASR::is_a<ASR::IntegerConstant_t>(*kind_value)) {
+                return constant_value_to_int<SemanticAbort>(
+                    ASR::down_cast<ASR::IntegerConstant_t>(kind_value)->m_n,
+                    "kind value", loc, diag);
+            } else {
+                diag.add(diag::Diagnostic(
+                    "Only Integer literals or expressions which "
+                    "reduce to constant Integer are accepted as kind parameters",
+                    diag::Level::Error, diag::Stage::Semantic, {
+                        diag::Label("", {loc})}));
+                throw SemanticAbort();
+            }
+        }
         case ASR::exprType::BitCast: {
             ASR::BitCast_t* kind_bc = ASR::down_cast<ASR::BitCast_t>(kind_expr);
             if (kind_bc->m_value) {
+                int64_t kv = 0;
+                if (!extract_int64_from_constant(kind_bc->m_value, kv)) {
+                    diag.add(diag::Diagnostic(
+                        "kind value is out of range for an integer kind parameter",
+                        diag::Level::Error, diag::Stage::Semantic, {
+                            diag::Label("", {loc})}));
+                    throw SemanticAbort();
+                }
                 return constant_value_to_int<SemanticAbort>(
-                    ASR::down_cast<ASR::IntegerConstant_t>(kind_bc->m_value)->m_n,
-                    "kind value", loc, diag);
+                    kv, "kind value", loc, diag);
             } else {
                 diag.add(diag::Diagnostic(
                     "Only Integer literals or expressions which "
@@ -3493,6 +3973,12 @@ inline int extract_kind(ASR::expr_t* kind_expr, const Location& loc, diag::Diagn
         case ASR::exprType::IntegerBinOp:
         // allow integer kinds (e.g. 4, 8 etc.)
         case ASR::exprType::IntegerConstant: {
+            int64_t kv = -1;
+            ASR::expr_t* eval_expr = ASRUtils::expr_value(kind_expr);
+            if (eval_expr && extract_int64_from_constant(eval_expr, kv)) {
+                return constant_value_to_int<SemanticAbort>(
+                    kv, "kind value", loc, diag);
+            }
             int a_kind = -1;
             if (!ASRUtils::extract_value(kind_expr, a_kind)) {
                 // we still need to ensure that values are constant
@@ -3527,9 +4013,16 @@ inline int extract_len(ASR::expr_t* len_expr, const Location& loc, diag::Diagnos
     int a_len = -1;
     switch( len_expr->type ) {
         case ASR::exprType::IntegerConstant: {
+            int64_t lv = 0;
+            if (!extract_int64_from_constant(len_expr, lv)) {
+                diag.add(diag::Diagnostic(
+                    "character length is out of range",
+                    diag::Level::Error, diag::Stage::Semantic, {
+                        diag::Label("", {loc})}));
+                throw SemanticAbort();
+            }
             a_len = constant_value_to_int<SemanticAbort>(
-                ASR::down_cast<ASR::IntegerConstant_t>(len_expr)->m_n,
-                "character length", loc, diag);
+                lv, "character length", loc, diag);
             break;
         }
         case ASR::exprType::Var: {
@@ -3541,9 +4034,16 @@ inline int extract_len(ASR::expr_t* len_expr, const Location& loc, diag::Diagnos
             if( len_variable->m_storage == ASR::storage_typeType::Parameter ) {
                 if( len_variable->m_type->type == ASR::ttypeType::Integer ) {
                     LCOMPILERS_ASSERT( len_variable->m_value != nullptr );
+                    int64_t lv = 0;
+                    if (!extract_int64_from_constant(len_variable->m_value, lv)) {
+                        diag.add(diag::Diagnostic(
+                            "character length is out of range",
+                            diag::Level::Error, diag::Stage::Semantic, {
+                                diag::Label("", {loc})}));
+                        throw SemanticAbort();
+                    }
                     a_len = constant_value_to_int<SemanticAbort>(
-                        ASR::down_cast<ASR::IntegerConstant_t>(len_variable->m_value)->m_n,
-                        "character length", loc, diag);
+                        lv, "character length", loc, diag);
                 } else {
                     diag.add(diag::Diagnostic(
                         "Integer variable required. " + std::string(len_variable->m_name) +
@@ -3921,8 +4421,8 @@ class ReplaceArgVisitor: public ASR::BaseExprReplacer<ReplaceArgVisitor> {
         if( !ASRUtils::is_array(ASRUtils::expr_type(x->m_v)) ) {
             // The size of a scalar associated with an assumed-rank dummy,
             // as in ReplaceFunctionParamWithArg::replace_ArraySize.
-            *current_expr = ASRUtils::EXPR(ASR::make_IntegerConstant_t(
-                al, x->base.base.loc, 1, x->m_type));
+            *current_expr = ASRUtils::make_IntegerConstant_util(
+                al, x->base.base.loc, 1, x->m_type);
         } else if( ASR::is_a<ASR::ArraySection_t>(*x->m_v) ) {
             *current_expr = ASRUtils::EXPR(ASRUtils::make_ArraySize_t_util(
                 al, x->base.base.loc, x->m_v, x->m_dim, x->m_type, x->m_value, true));
@@ -4023,6 +4523,10 @@ class ReplaceWithFunctionParamVisitor: public ASR::BaseExprReplacer<ReplaceWithF
 
     void replace_Var(ASR::Var_t* x);
 
+    // A derived type's component tree is the type definition, not this
+    // procedure. Walking it would rewrite that shared node and copy it.
+    void replace_StructType(ASR::StructType_t* /*x*/) {}
+
     ASR::ttype_t* replace_args_with_FunctionParam(ASR::ttype_t* t, SymbolTable* current_scope);
 
 };
@@ -4090,6 +4594,45 @@ class SymbolDuplicator {
     ASR::symbol_t* duplicate_Variable(ASR::Variable_t* variable,
         SymbolTable* destination_symtab);
 
+    template <class Duplicator>
+    ASR::symbol_t* duplicate_Variable(ASR::Variable_t* variable,
+        SymbolTable* destination_symtab, Duplicator &node_duplicator) {
+        node_duplicator.success = true;
+        ASR::expr_t* m_symbolic_value = node_duplicator.duplicate_expr(variable->m_symbolic_value);
+        if( !node_duplicator.success ) {
+            return nullptr;
+        }
+        node_duplicator.success = true;
+        ASR::expr_t* m_value = node_duplicator.duplicate_expr(variable->m_value);
+        if( !node_duplicator.success ) {
+            return nullptr;
+        }
+        node_duplicator.success = true;
+        ASR::ttype_t* m_type = node_duplicator.duplicate_ttype(variable->m_type);
+        if( !node_duplicator.success ) {
+            return nullptr;
+        }
+        Vec<ASR::codimension_t> codims;
+        codims.reserve(al, variable->n_codims);
+        for (size_t i = 0; i < variable->n_codims; i++) {
+            ASR::codimension_t codim = variable->m_codims[i];
+            codim.m_start = node_duplicator.duplicate_expr(codim.m_start);
+            codim.m_end = node_duplicator.duplicate_expr(codim.m_end);
+            if (!node_duplicator.success) return nullptr;
+            codims.push_back(al, codim);
+        }
+        return ASR::down_cast<ASR::symbol_t>(
+            ASRUtils::make_Variable_t_util(al, variable->base.base.loc, destination_symtab,
+                variable->m_name, variable->m_dependencies, variable->n_dependencies,
+                variable->m_intent, m_symbolic_value, m_value, variable->m_storage,
+                m_type, variable->m_type_declaration, variable->m_abi, variable->m_access,
+                variable->m_presence, variable->m_value_attr, variable->m_target_attr,
+                variable->m_contiguous_attr, variable->m_bindc_name, variable->m_is_volatile,
+                variable->m_is_asynchronous, variable->m_is_protected, variable->m_pass_attr, variable->m_self_argument,
+                codims.p, codims.size()
+            ));
+    }
+
     ASR::symbol_t* duplicate_ExternalSymbol(ASR::ExternalSymbol_t* external_symbol,
         SymbolTable* destination_symtab) {
             return ASR::down_cast<ASR::symbol_t>(ASR::make_ExternalSymbol_t(
@@ -4112,6 +4655,67 @@ class SymbolDuplicator {
             Vec<ASR::stmt_t*> &new_body,
             SymbolTable *orig_symtab = nullptr);
 
+    class DeclarationSymbolRemapper:
+            public ASR::BaseWalkVisitor<DeclarationSymbolRemapper> {
+        const std::vector<std::pair<SymbolTable*, SymbolTable*>> &copied_scopes;
+
+    public:
+        DeclarationSymbolRemapper(
+                const std::vector<std::pair<SymbolTable*, SymbolTable*>> &scopes):
+            copied_scopes(scopes) {}
+
+        ASR::symbol_t *remap(ASR::symbol_t *symbol) {
+            if (!symbol) return nullptr;
+            SymbolTable *owner = ASRUtils::symbol_parent_symtab(symbol);
+            for (const auto &scopes : copied_scopes) {
+                if (owner != scopes.first) continue;
+                ASR::symbol_t *copy = scopes.second->get_symbol(
+                    ASRUtils::symbol_name(symbol));
+                return copy && copy->type == symbol->type ? copy : symbol;
+            }
+            return symbol;
+        }
+
+        void visit_Var(const ASR::Var_t &x) {
+            const_cast<ASR::Var_t&>(x).m_v = remap(x.m_v);
+        }
+
+        void visit_FunctionCall(const ASR::FunctionCall_t &x) {
+            ASR::BaseWalkVisitor<DeclarationSymbolRemapper>::visit_FunctionCall(x);
+            auto &call = const_cast<ASR::FunctionCall_t&>(x);
+            call.m_name = remap(call.m_name);
+            call.m_original_name = remap(call.m_original_name);
+        }
+
+        void visit_StructInstanceMember(const ASR::StructInstanceMember_t &x) {
+            ASR::BaseWalkVisitor<DeclarationSymbolRemapper>::visit_StructInstanceMember(x);
+            const_cast<ASR::StructInstanceMember_t&>(x).m_m = remap(x.m_m);
+        }
+
+        void visit_FunctionPointerCast(const ASR::FunctionPointerCast_t &x) {
+            ASR::BaseWalkVisitor<DeclarationSymbolRemapper>::visit_FunctionPointerCast(x);
+            const_cast<ASR::FunctionPointerCast_t&>(x).m_to = remap(x.m_to);
+        }
+
+        void visit_ScopedVariableAttribute(const ASR::ScopedVariableAttribute_t &x) {
+            const_cast<ASR::ScopedVariableAttribute_t&>(x).m_variable =
+                remap(x.m_variable);
+        }
+    };
+
+    // The second copying phase remaps only declarations from copied scopes.
+    // Host-associated symbols and members of uncopied nominal types retain
+    // their identities, even when a local declaration has the same name.
+    void fixup_local_declarations(SymbolTable *new_scope,
+            SymbolTable *orig_scope) {
+        std::vector<std::pair<SymbolTable*, SymbolTable*>> copied_scopes;
+        fixup_declarations_in_scope(new_scope, orig_scope, copied_scopes);
+    }
+
+    void fixup_declarations_in_scope(SymbolTable *new_scope,
+            SymbolTable *orig_scope,
+            std::vector<std::pair<SymbolTable*, SymbolTable*>> &copied_scopes);
+
     // Recursively re-duplicate AssociateBlock and Block bodies with
     // scope awareness. duplicate_AssociateBlock and duplicate_Block use
     // a non-scoped duplicator, so Var references in the body still
@@ -4119,28 +4723,6 @@ class SymbolDuplicator {
     // and Blocks (including nested ones) and re-duplicates from the
     // original bodies using a scoped duplicator that resolves symbols
     // through the new scope chain.
-    // A variable copied from `orig_scope` into `new_scope` whose type is
-    // declared by a symbol of `orig_scope` (e.g. a procedure variable
-    // declared with an interface of the same procedure) is declared by the
-    // copy of that symbol, so the copy does not refer into the original.
-    // The same holds for a variable of a scope nested in the copy (a BLOCK,
-    // ASSOCIATE or contained procedure) declared by a symbol of any
-    // enclosing copied scope. Such a variable also reads the copies of the
-    // variables of the enclosing copied scopes in its type and values, such
-    // as the extent `n` of `real :: w(n)` in a BLOCK of a routine with the
-    // dummy argument `n`: a nested scope is copied before the variables of
-    // its enclosing scope may exist, so remap_local_references, which
-    // resolves names in the variable's own scope, cannot do it.
-    void fixup_local_type_declarations(SymbolTable *new_scope,
-            SymbolTable *orig_scope) {
-        std::vector<std::pair<SymbolTable*, SymbolTable*>> copied_scopes;
-        fixup_type_declarations_in_scope(new_scope, orig_scope, copied_scopes);
-    }
-
-    void fixup_type_declarations_in_scope(SymbolTable *new_scope,
-            SymbolTable *orig_scope,
-            std::vector<std::pair<SymbolTable*, SymbolTable*>> &copied_scopes);
-
     void fixup_nested_block_bodies(SymbolTable *new_scope,
             SymbolTable *orig_scope);
 
@@ -4220,9 +4802,10 @@ class CheckSymbolReplacer: public ASR::BaseExprReplacer<CheckSymbolReplacer> {
 
     ASR::symbol_t* handle_symbol(ASR::symbol_t* x);
 
+    // A Var is not a call, so it adds no function dependency (only call
+    // targets do, as in asr_verify), e.g. the struct in a Cast's m_dest.
     void replace_Var(ASR::Var_t *x) {
         x->m_v = handle_symbol(x->m_v);
-        ADD_ASR_DEPENDENCIES(current_scope, x->m_v, current_function_dependencies);
     }
 
     void replace_FunctionCall(ASR::FunctionCall_t* x) {
@@ -4230,7 +4813,6 @@ class CheckSymbolReplacer: public ASR::BaseExprReplacer<CheckSymbolReplacer> {
         ADD_ASR_DEPENDENCIES(current_scope, x->m_name, current_function_dependencies);
         if (x->m_original_name) {
             x->m_original_name = handle_symbol(x->m_original_name);
-            ADD_ASR_DEPENDENCIES(current_scope, x->m_original_name, current_function_dependencies);
         }
     }
 
@@ -4780,6 +5362,7 @@ inline bool is_array_constant_element_type(ASR::ttype_t* type) {
     int kind = ASRUtils::extract_kind_from_ttype_t(type);
     switch (type->type) {
         case ASR::ttypeType::Integer:
+            return kind == 1 || kind == 2 || kind == 4 || kind == 8 || kind == 16;
         case ASR::ttypeType::UnsignedInteger:
             return kind == 1 || kind == 2 || kind == 4 || kind == 8;
         case ASR::ttypeType::Real:
@@ -4823,7 +5406,7 @@ template<typename T>
 T* set_data_int(T* data, ASR::expr_t** a_args, size_t n_args) {
     for (size_t i = 0; i < n_args; i++) {
         data[i] = checked_bit_pattern_cast<T>(
-            ASR::down_cast<ASR::IntegerConstant_t>(ASRUtils::expr_value(a_args[i]))->m_n);
+            lf_i128_to_i64(extract_int128_value(ASRUtils::expr_value(a_args[i]))));
     }
     return data;
 }
@@ -4861,7 +5444,7 @@ inline long double load_long_double(const uint8_t* bytes) {
 
 inline std::string float128_to_string(const uint8_t* bytes) {
     char buf[64];
-    lf_f128_to_str(buf, load_float128(bytes));
+    _lfortran_f128_to_str(buf, load_float128(bytes));
     return buf;
 }
 
@@ -5116,8 +5699,7 @@ static inline void promote_ints_to_kind_8(ASR::expr_t** m_args, size_t n_args,
     for (size_t i = 0; i < n_args; i++) {
         if (ASRUtils::is_integer(*ASRUtils::expr_type(m_args[i]))) {
             ASR::ttype_t* arg_type = ASRUtils::expr_type(m_args[i]);
-            ASR::ttype_t* dest_type = ASRUtils::duplicate_type(al, arg_type);
-            ASRUtils::set_kind_to_ttype_t(dest_type, 8);
+            ASR::ttype_t* dest_type = ASRUtils::type_with_kind(al, arg_type, 8);
             m_args[i] = CastingUtil::perform_casting(m_args[i], dest_type, al, loc);
         }
     }
@@ -5139,6 +5721,11 @@ ASR::asr_t* make_IntrinsicArrayFunction_t_util(
     Allocator &al, const Location &a_loc, int64_t arr_intrinsic_id,
     ASR::expr_t** a_args, size_t n_args, int64_t a_overload_id,
     ASR::ttype_t* a_type, ASR::expr_t* a_value);
+
+// this_image(coarray [, team]): the cosubscripts of the invoking image
+ASR::asr_t* make_ThisImageCoarray_t_util(
+    Allocator &al, const Location &a_loc, ASR::expr_t** a_args,
+    size_t n_args, ASR::ttype_t* a_type);
 
 // Whether `x`, an array variable whose rightmost part-name is `v`, can be
 // discontiguous by itself: a pointer, an assumed-shape or an assumed-rank
@@ -5217,6 +5804,17 @@ static inline bool is_array_indexed_with_array_indices(T* x) {
     return is_array_indexed_with_array_indices(x->m_args, x->n_args);
 }
 
+// Whether `x` is a section or an element selection with a vector subscript,
+// as in `w(idx)` or `w(idx, 1:2)`.
+static inline bool is_vector_subscripted_selection(ASR::expr_t* x) {
+    return (ASR::is_a<ASR::ArraySection_t>(*x) &&
+            is_array_indexed_with_array_indices(
+                ASR::down_cast<ASR::ArraySection_t>(x))) ||
+        (ASR::is_a<ASR::ArrayItem_t>(*x) &&
+            is_array_indexed_with_array_indices(
+                ASR::down_cast<ASR::ArrayItem_t>(x)));
+}
+
 // The part of nonzero rank of a chain of components, as in `w%nest` with `w`
 // an array, or `s%w` with `s` a scalar and `w` an array component: walk down
 // the chain for as long as the parent of a component is itself an array. What
@@ -5247,8 +5845,22 @@ static inline ASR::expr_t* get_struct_member_chain_array_part(ASR::expr_t* expr)
 // an array variable (of any kind: fixed size, `allocatable`, `pointer`,
 // assumed-shape), in an array component of a scalar, as in `s%w%u(1)`, or in
 // a section of either, as in `w(2:4)%u(1)`. The array passes bind such a
-// section to a pointer, or copy it, before they index it.
+// section to a pointer, or copy it, before they index it. With a vector
+// subscript, as in `w(idx)%u(1)`, they copy it or index it as `w(idx(i))`.
 ASR::expr_t* struct_base_lending_shape(ASR::ArrayItem_t* x);
+
+// The address of the array with a vector subscript below the components of
+// `w(idx)%u`, `w(idx)%u(2)` or `w(idx, 1:2)%u`, which gives the reference its
+// shape, or nullptr when there is none. The array passes index it element by
+// element, as `w(idx(i))`, and select the components out of each element.
+ASR::expr_t** vector_subscripted_struct_base(ASR::expr_t** expr_address);
+
+// The array with a vector subscript below the components of `x`, as found by
+// the function above, or nullptr.
+static inline ASR::expr_t* get_vector_subscripted_struct_base(ASR::expr_t* x) {
+    ASR::expr_t** base = vector_subscripted_struct_base(&x);
+    return base != nullptr ? *base : nullptr;
+}
 
 ASR::ttype_t* create_array_type_with_empty_dims(Allocator& al,
     size_t value_n_dims, ASR::ttype_t* value_type);
@@ -5294,9 +5906,11 @@ class RemoveArrayProcessingNodeReplacer: public ASR::BaseExprReplacer<RemoveArra
 
     Allocator& al;
     bool preserve_struct_array_broadcast;
+    bool preserve_static_array_broadcast;
 
     RemoveArrayProcessingNodeReplacer(Allocator& al_): al(al_) {
         preserve_struct_array_broadcast = false;
+        preserve_static_array_broadcast = false;
     }
 
     void replace_ArrayBroadcast(ASR::ArrayBroadcast_t* x);
@@ -5342,8 +5956,9 @@ class RemoveArrayProcessingNodeVisitor: public ASR::CallReplacerOnExpressionsVis
 static inline int64_t get_fixed_string_len(const ASR::ttype_t* type_t) {
     if (ASR::is_a<ASR::String_t>(*type_t)) {
         ASR::expr_t* len_expr = ASR::down_cast<ASR::String_t>(type_t)->m_len;
-        if (len_expr && ASR::is_a<ASR::IntegerConstant_t>(*len_expr)) {
-            return ASR::down_cast<ASR::IntegerConstant_t>(len_expr)->m_n;
+        int64_t len = -1;
+        if (len_expr && extract_int64_from_constant(len_expr, len)) {
+            return len;
         }
     }
     return -1;
@@ -5434,6 +6049,11 @@ bool binding_overrides(const ASR::StructMethodDeclaration_t *x,
 // binding.
 ASR::StructMethodDeclaration_t* type_bound_specific_binding(
     ASR::symbol_t *specific, ASR::Struct_t *type);
+
+// If `x` calls a type-bound procedure and its receiver `m_dt` has a declared
+// Struct type that overrides that binding, returns the overriding binding;
+// otherwise returns nullptr.
+ASR::symbol_t* resolve_overridden_struct_method(ASR::FunctionCall_t *x);
 
 // Fortran 2018 7.5.7.3: an overriding type-bound procedure and the one it
 // overrides must have the same interface apart from the passed-object dummy
@@ -5563,6 +6183,20 @@ bool has_only_static_component_targets(ASR::symbol_t* struct_sym);
 // from the value. An empty string means the type has no scalar code: an array
 // or a derived type is described through its elements or components.
 std::string get_format_type_code(ASR::ttype_t* type);
+
+// Order SELECT TYPE guards so exact TYPE IS guards precede CLASS IS guards
+// and more specific CLASS IS extensions precede their ancestors (F2018 11.1.11.3).
+void order_select_type_guards(ASR::type_stmt_t **guards, size_t n);
+
+// Returns true if a module procedure's body is small, scalar-only, and
+// call-free enough to be emitted with `available_externally` linkage for
+// cross-module inlining under `--fast`.
+bool is_eligible_for_available_externally_body(const ASR::Function_t &x);
+
+ASR::Variable_t *association_variable(ASR::expr_t *expr);
+ASR::expr_t *association_value(const ASR::Variable_t &variable);
+bool association_is_definable(ASR::expr_t *value);
+bool association_has_target(ASR::expr_t *value);
 
 } // namespace ASRUtils
 

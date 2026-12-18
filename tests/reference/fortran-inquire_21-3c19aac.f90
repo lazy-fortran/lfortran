@@ -1,3 +1,4 @@
+
 module lfortran_intrinsic_custom
 implicit none
 interface newunit
@@ -5,6 +6,128 @@ interface newunit
 end interface newunit
 
 contains
+
+subroutine dtio_internal_read_begin_array(unit, records)
+    integer(4) :: i
+    character(len=0, kind=1) :: lfortran_iomsg
+    character(len=*, kind=1), dimension(:), intent(in) :: records
+    integer(4), intent(out) :: unit
+    call dtio_internal_read_connect(unit)
+    do i = 1, size(records)
+        write(unit, "(a)", iomsg=lfortran_iomsg) records(i)
+    end do
+    call dtio_internal_read_rewind(unit)
+end subroutine dtio_internal_read_begin_array
+
+subroutine dtio_internal_read_begin_scalar(unit, record)
+    character(len=0, kind=1) :: lfortran_iomsg
+    character(len=*, kind=1), intent(in) :: record
+    integer(4), intent(out) :: unit
+    call dtio_internal_read_connect(unit)
+    write(unit, "(a)", iomsg=lfortran_iomsg) record
+    call dtio_internal_read_rewind(unit)
+end subroutine dtio_internal_read_begin_scalar
+
+subroutine dtio_internal_read_connect(unit)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(out) :: unit
+    interface
+        subroutine c_dtio_internal_read_connect(unit) bind(c, name = "_lfortran_dtio_internal_read_connect")
+            integer(4), intent(out) :: unit
+        end subroutine c_dtio_internal_read_connect
+
+    end interface
+    call c_dtio_internal_read_connect(unit)
+end subroutine dtio_internal_read_connect
+
+subroutine dtio_internal_read_end(unit)
+    integer(4), intent(in) :: unit
+    close(unit)
+end subroutine dtio_internal_read_end
+
+subroutine dtio_internal_read_rewind(unit)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_internal_read_rewind(unit) bind(c, name = "_lfortran_dtio_internal_read_rewind")
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_internal_read_rewind
+
+    end interface
+    call c_dtio_internal_read_rewind(unit)
+end subroutine dtio_internal_read_rewind
+
+subroutine dtio_list_directed_skip_blanks(unit, iostat, report_flags)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(out) :: iostat
+    integer(4), intent(in) :: report_flags
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_list_directed_skip_blanks(unit, iostat, report_flags) bind(c,&
+         name = "_lfortran_dtio_list_directed_skip_blanks")
+            integer(4), intent(out) :: iostat
+            integer(4), intent(in) :: report_flags
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_list_directed_skip_blanks
+
+    end interface
+    call c_dtio_list_directed_skip_blanks(unit, iostat, report_flags)
+end subroutine dtio_list_directed_skip_blanks
+
+subroutine dtio_unformatted_read_begin(unit)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_unformatted_read_begin(unit) bind(c, name = "_lfortran_dtio_unformatted_read_begin")
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_unformatted_read_begin
+
+    end interface
+    call c_dtio_unformatted_read_begin(unit)
+end subroutine dtio_unformatted_read_begin
+
+subroutine dtio_unformatted_read_end(unit, iostat, has_iostat)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(in) :: has_iostat
+    integer(4), intent(inout) :: iostat
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_unformatted_read_end(unit, iostat, has_iostat) bind(c,&
+         name = "_lfortran_dtio_unformatted_read_end")
+            integer(4), intent(in) :: has_iostat
+            integer(4), intent(inout) :: iostat
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_unformatted_read_end
+
+    end interface
+    call c_dtio_unformatted_read_end(unit, iostat, has_iostat)
+end subroutine dtio_unformatted_read_end
+
+subroutine dtio_unformatted_write_begin(unit)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_unformatted_write_begin(unit) bind(c, name = "_lfortran_dtio_unformatted_write_begin")
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_unformatted_write_begin
+
+    end interface
+    call c_dtio_unformatted_write_begin(unit)
+end subroutine dtio_unformatted_write_begin
+
+subroutine dtio_unformatted_write_end(unit, iostat)
+    use, intrinsic :: iso_c_binding, only: c_int32_t
+    integer(4), intent(in) :: iostat
+    integer(4), intent(in) :: unit
+    interface
+        subroutine c_dtio_unformatted_write_end(unit, iostat) bind(c, name = "_lfortran_dtio_unformatted_write_end")
+            integer(4), intent(in) :: iostat
+            integer(4), intent(in) :: unit
+        end subroutine c_dtio_unformatted_write_end
+
+    end interface
+    call c_dtio_unformatted_write_end(unit, iostat)
+end subroutine dtio_unformatted_write_end
 
 integer(4) function get_valid_newunit() result(unit)
     integer(4) :: lun
@@ -51,10 +174,7 @@ end subroutine newunit_int_8
 end module lfortran_intrinsic_custom
 
 program inquire_21
-use lfortran_intrinsic_custom, only: newunit_int_1
-use lfortran_intrinsic_custom, only: newunit_int_2
 use lfortran_intrinsic_custom, only: newunit_int_4
-use lfortran_intrinsic_custom, only: newunit_int_8
 implicit none
 character(len=32, kind=1) :: access
 character(len=32, kind=1) :: action

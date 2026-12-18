@@ -2,11 +2,11 @@
     "basename": "asr-template_sort_02-0aa4518",
     "cmd": "lfortran --show-asr --no-color {infile} -o {outfile}",
     "infile": "tests/../integration_tests/template_sort_02.f90",
-    "infile_hash": "eef023a1757d9214fd00f706bac7beb20b37ad2bbe4e74b4f1599e78",
+    "infile_hash": "014be65e33e4c9ecf54324c9749cb8b1a095361a16c4a7243b92707c",
     "outfile": null,
     "outfile_hash": null,
     "stdout": "asr-template_sort_02-0aa4518.stdout",
-    "stdout_hash": "66f93b2f7678819734ec9e14cf5282db59dd0516bf8f2afea4328e49",
+    "stdout_hash": "aca5f6073c7d17e72bbe57063534b139db24d6e7d70c399a25ff9d5c",
     "stderr": null,
     "stderr_hash": null,
     "returncode": 0

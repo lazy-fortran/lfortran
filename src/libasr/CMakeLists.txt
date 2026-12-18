@@ -21,7 +21,8 @@ endif ()
 configure_file(config.h.in ${CMAKE_CURRENT_BINARY_DIR}/config.h)
 
 if (NOT "${CMAKE_CURRENT_SOURCE_DIR}" STREQUAL "${CMAKE_CURRENT_BINARY_DIR}")
-    foreach(header IN ITEMS lfortran_intrinsics.h lfortran_stdin.h ISO_Fortran_binding.h)
+    foreach(header IN ITEMS lfortran_intrinsics.h lfortran_stdin.h
+            lfortran_interrupt.h ISO_Fortran_binding.h)
         configure_file(
             "${CMAKE_CURRENT_SOURCE_DIR}/runtime/${header}"
             "${CMAKE_CURRENT_BINARY_DIR}/runtime/${header}"
@@ -34,6 +35,7 @@ set(SRC
     codegen/asr_to_cpp.cpp
     codegen/asr_to_c.cpp
     codegen/asr_to_julia.cpp
+    codegen/asr_to_lean.cpp
     codegen/asr_to_python.cpp
     codegen/asr_to_fortran.cpp
     codegen/asr_to_py.cpp
@@ -158,6 +160,7 @@ set(SRC
     asr_utils.cpp
     casting_utils.cpp
     asr_scopes.cpp
+    asr_type_table.cpp
     asr_text.cpp
     asr_text_parser.cpp
     modfile.cpp

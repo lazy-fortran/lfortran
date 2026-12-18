@@ -182,7 +182,7 @@
                                                     (Real 4)
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -216,6 +216,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             circle_area:
                                 (Function
@@ -331,7 +332,7 @@
                                     )]
                                     (Var 4 area)
                                     Private
-                                    .true.
+                                    .false.
                                     .true.
                                     ()
                                 ),

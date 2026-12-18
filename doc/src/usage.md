@@ -94,6 +94,36 @@ scalars; fixed-size arrays when dimensions are compile-time constants;
 derived types via structure constructors or typed expressions.
 The inferred kind matches the expression (`3.14d0` produces `real(8)`).
 
+#### Inferred loop indices
+
+`:=` can also declare a `DO` control variable from the scalar integer
+initial bound, preserving its kind:
+
+```fortran
+real :: arr(10)
+do i := 1, 10
+    tmp := real(i)
+    arr(i) = tmp
+end do
+```
+
+As with an ordinary local `:=` declaration, `i` and `tmp` belong to the
+containing procedure, main program, or explicit `BLOCK`, not a new implicit
+loop scope. They cannot redeclare a local name; the assignments execute on
+each applicable iteration. Bounds and an optional step otherwise use ordinary
+`DO` semantics, including evaluating the initial bound only once.
+
+An array constructor can infer its own implied-`DO` index:
+
+```fortran
+arr := [(real(i), i := 1, 10)]
+```
+
+Here `i` is local to the implied-`DO`, like a Fortran array-constructor
+index. It does not declare or modify an enclosing `i`. Nested implied loops
+must use distinct index names. Both forms retain `:=` in the AST and source
+output, but lower to ordinary typed ASR loops; backends do not infer types.
+
 #### Guidance
 
 Use `:=` when the type is evident from the right-hand side:
@@ -176,9 +206,10 @@ sequences. Unsupported controls, invalid UTF-8, and unfinished sequences when
 leaving a cell produce an explicit error. Retained incomplete sequences,
 styling metadata per refresh, and a final-cell combining cluster are each
 limited to 64 KiB; rejection restores terminal mode and cursor visibility.
-A cell's output is shown when the cell finishes or reads input. A cell that fails
-aborts the cells waiting behind it, unless it was sent with `stop_on_error`
-false.
+A cell's output is shown when the cell finishes or reads input. A cell that fails,
+including one interrupted with `KeyboardInterrupt`, aborts the cells waiting
+behind it, unless the failing request was sent with `stop_on_error=false`.
+Newly submitted cells can run after interruption with either setting.
 Delivery is not guaranteed if a client cannot consume output fast enough.
 Once more than 64 MiB of output waits for a client, the built-in kernel drops
 the oldest of it, not the newest, and puts a notice in its place, so that a
@@ -189,32 +220,57 @@ part of it not yet sent cannot be dropped. While it is still being sent, the
 latest output is kept and earlier output is replaced by that notice, so nothing
 is lost silently and memory stays bounded.
 
+On Linux and macOS, a runtime error, such as an index out of bounds or a
+failed READ without `iostat=`, ends only its cell: the cell shows the error
+and fails with a `RuntimeError`, and the session goes on. Elsewhere, and with
+`--openmp`, it stops the kernel, as it stops a program.
+
 A READ asks the client that ran the cell. If that client disconnects, the
 READ fails with an I/O error: a READ with `iostat=` gets it and the cell goes
-on, but any other READ stops the kernel with a runtime error, as it stops a
-program. STOP, ERROR STOP and a crash stop the kernel too. A kernel that stops
-ends the session of every client; the prompt that started it then exits with
-the kernel's exit status, as it did when it ran its cells itself.
+on; any other READ fails with a runtime error. STOP, ERROR STOP and a crash
+stop the kernel. A kernel that stops ends the session of every client; the
+prompt that started it then exits with the kernel's exit status, as it did
+when it ran its cells itself.
 
 The prompt that starts a kernel ends that kernel when the prompt exits, and
 removes the connection file. Exiting ends the kernel while another client is
-still connected, and during a cell that does not return. Ctrl-C ends the
-prompt and the kernel. The kernel also stops, removing the connection file,
+still connected, and during a cell that does not return. On Linux and macOS,
+at the idle prompt, as in IPython, Ctrl-C discards the line being edited and
+shows a new prompt; Ctrl-D on an empty line exits. During a cell, Ctrl-C
+interrupts it, also while it waits for input in a READ: the cell stops with a
+`KeyboardInterrupt`, and the prompt and the session's state remain. Pressing
+it again soon after only repeats the interrupt. A cell that cannot be
+interrupted, such as one inside a long call into C code, keeps running. After
+two seconds the prompt then says so, and one more Ctrl-C ends the prompt and
+the kernel it started, losing the session's state. This is the way to stop a
+cell that does not return; a prompt that only joined ends but leaves the
+kernel running. When the prompt does not read a terminal, Ctrl-C at the idle
+prompt ends the prompt and the kernel. On Windows, Ctrl-C ends the prompt and
+the kernel. The kernel also stops, removing the connection file,
 when that prompt cannot end it, such as when its terminal closes or it is
 killed with `kill -9`. A prompt that only joins, with
 `lfortran --connect FILE`, leaves the kernel running; that session lasts
-until the kernel itself stops. The way to stop a cell that does not return
-is to end the prompt that started the kernel. Jupyter's Interrupt has no
-effect until the cell ends. Whoever can read the connection file can run
+until the kernel itself stops. Jupyter's Interrupt stops a
+running cell in the built-in and the Xeus kernel on Linux and macOS, also while it waits
+for input in a READ. What the cell did before it was interrupted stays done
+(variables it assigned, output it wrote); it is not rolled back, and what it
+allocated and did not free leaks. A single long call into foreign code still
+runs until it returns. The commands that `execute_command_line` runs are
+ended with it, unless the kernel is the foreground job of a terminal, where
+Ctrl-C at that terminal reaches the command instead. See
+[interactive evaluation](interactive_evaluation.md) for how a cell is
+interrupted and the limits. Whoever can read the connection file can run
 code as its owner. The file is readable by its owner only.
 
 The client is LFortran's own. The kernel is LFortran's own implementation of
 the Jupyter messaging protocol (ZeroMQ over TCP with HMAC-SHA256 signatures),
 which needs no third-party library. In a build with `WITH_XEUS=yes`,
 `lfortran` and `lfortran kernel` both run the Xeus kernel, and the prompt
-still ends that kernel when it exits. The Xeus kernel uses Xeus's own server
-for every channel. A READ whose client has disconnected waits there, and the
-clients behind that cell wait with it. A cell that fails aborts the requests
+still ends that kernel when it exits. It uses Xeus's split server, which reads
+control messages on their own thread, so an interrupt reaches a running cell.
+For TCP/IPv4 connections, it uses LFortran's stdin channel, so that an
+interrupt ends a READ that waits for input; with other transports, a READ
+waits for its input before an interrupt takes effect. A cell that fails aborts the requests
 already waiting with an error reply and no idle status, so a client that
 waits for the aborted cell to become idle waits with it. See
 `src/lfortran/jupyter.cpp` and `src/lfortran/fortran_kernel.cpp`.
@@ -233,22 +289,48 @@ compilation options, output options, link options and so on.
 
 * `--fixed-form`, Parse the file assuming Fortran 66 format (6 spaces)
 * `--fixed-form-infer`, Use heuristics to infer if a file is in fixed form
+* `-ffixed-line-length-<n>`, Ignore text after column `<n>` (at least 7, default 72) of fixed-form lines; `-ffixed-line-length-none` (or `-ffixed-line-length-0`) uses the whole line
 
 ### Source code processing
 
 * `--cpp`, Enable C preprocessing
 * `-E`, Preprocess only; do not compile, assemble or link
 
+With `--cpp`, `#line <number> ["filename"]` and numeric line markers
+(`# <number> ["filename"]`) set the logical location used by `__LINE__` and
+`__FILE__`. Numeric markers can also have flags after the filename. The number
+applies to the following source line; omitting the filename keeps the current
+logical name. Filename operands are C string literals: escapes such as `\056`
+and `\x2E` are decoded before updating the logical name. A decoded NUL terminates
+the logical filename. Whitespace between
+the line number and the opening filename quote is optional. C block comments
+separate directive tokens, but remain literal inside quoted filenames.
+Standard `#line` operands support macro expansion using C string-literal
+quoting, including escaped quotes; numeric-marker operands are not expanded.
+Builtins in continued directives retain their operand locations, including
+lines crossed by block comments.
+Newlines in logical filenames are re-escaped when emitting `__FILE__`.
+Generated filename strings remain single tokens during macro rescanning;
+macro-like text inside them is not expanded.
+These locations also apply inside macro expansions. An included file has its
+own logical location, and returning from it restores the including file's
+location. Logical filenames do not change include search paths. This controls
+builtin macro values, not parser diagnostic remapping.
+
 ### Other inputs
 
 * `-D <macro>=<value>` Define a macro (or 1 if <value> omitted)
+* `-U <macro>` Undefine a macro, including a predefined one such as
+  `__LFORTRAN__`; `-D` and `-U` options apply in command line order, so
+  `-DX -UX` leaves `X` undefined and `-UX -DX` defines it
 * `-I <value>`, Include path for `include` statements
 * `-L <value>`, Library path for shared libraries
 * `-l <value>`, Link library naming a linkable shared library
 
 ### Compiler feature selections
 
-* `--fast`, Optimize for best performance on the host CPU (disable strict standard compliance). This implies native CPU selection unless `--march`, `--mcpu`, `--mtune`, or `--target` is specified. Without `--fast`, the LLVM backend runs no optimizations, like `-O0` in Clang and Flang (WebAssembly targets keep LLVM's default code generation level, which keeps the number of locals per function within engine limits); `-O<level>` is currently accepted and ignored.
+* `--fast`, Optimize for best performance on the host CPU (disable strict standard compliance). This implies native CPU selection unless `--march`, `--mcpu`, `--mtune`, or `--target` is specified. Without `--fast`, the LLVM backend runs no optimizations, like `-O0` in Clang and Flang (WebAssembly targets keep LLVM's default code generation level, which keeps the number of locals per function within engine limits); `-O<level>` is currently accepted and ignored. Runtime checks are off, and LLVM is told that the corresponding errors cannot happen (`nsw`, `noalias`, TBAA, and fast-math `nnan`/`ninf`).
+* `--fast-safe`, The optimizations of `--fast`, with every runtime check still on. LLVM is not told that a runtime error cannot happen, so a failing check is reported instead of becoming undefined behavior. It selects the native CPU the same way `--fast` does. It cannot be combined with `--fast`. `--array-bounds-checking` and `--no-array-bounds-checking` override the check either mode would select.
 * `--implicit-argument-casting`, Allow implicit argument casting
 * `--internal-procedure-thunks <K>`, The number of instances of a procedure that can be active at the same time while holding procedure values of its internal procedures (default 8); see [Procedure values of internal procedures](#procedure-values-of-internal-procedures)
 * `--implicit-interface`, Allow implicit interface
@@ -262,6 +344,7 @@ compilation options, output options, link options and so on.
 * `--march <value>`, Select the instruction-set architecture. Use `native` for the host ISA.
 * `--mcpu <value>`, Select both the CPU instruction set and scheduling model. Use `native` for the host CPU.
 * `--mtune <value>`, Select the CPU scheduling model without changing the instruction set. Use `native` for the host CPU.
+* `--mcmodel <model>`, Select the LLVM code model (`tiny`, `small`, `kernel`, `medium`, `large`; target-dependent, e.g. `--mcmodel=medium` on x86-64 for programs with more than 2 GB of static data).
 * `--backend` flag is used to specify the target backend for code generation in LFortran. The supported backends are:
   
   - `llvm`: The most advanced and default backend, used for generating LLVM IR or machine code through LLVM.
@@ -390,8 +473,58 @@ for module-only source files, retaining `cc` as the default when neither
 variable is set. This does not change the C++ compiler used for generated C++.
 
 The LLVM backend links Linux and macOS executables itself, with LLD built
-into the `lfortran` binary. On Linux it locates the C runtime (startup
-objects, dynamic linker, libc and libgcc); on macOS it links against
+into the `lfortran` binary. On Linux, the default dynamic link
+(`--linker-crt=lfortran`) uses LFortran's startup code, LLVM compiler-rt
+and the host `libc.so.6` and `libm.so.6`. Pixi supplies compiler-rt at build
+time. Its builtins are linked statically, so running the resulting program
+does not require a compiler-rt installation. For single and double complex
+division, LFortran uses a wider division when the target provides enough
+exponent range. Extended and binary128 complex division track the exponents
+of intermediate products separately to avoid overflow.
+For mixed-language programs that need GCC-specific helpers such as
+`__morestack`, the default linker also searches a matching `libgcc.a` after
+compiler-rt if one is installed.
+
+For default dynamic links, LLD searches user library directories, including
+those passed with `-Wl,-L`, before the system directories. If a development
+file such as `librt.so` or `librt.a` is missing, the linker scripts in
+`crt/host-libs/` beside the LFortran runtime resolve `-lrt` to the installed
+`librt.so.1`. This also works for library requests in linker scripts and
+forwarded linker flags. The scripts have stable paths so linker dependency
+files remain valid for incremental builds.
+
+Legacy `.init` and `.fini` code runs as with the system C startup files on
+x86_64, AArch64 and ppc64le; RISC-V glibc does not use legacy
+`DT_INIT`/`DT_FINI` by default. An executable's explicit
+`-Wl,--init=setup` selects `setup` instead of `_init`, including for PIE
+links. LFortran's `crt1.o` also supplies glibc's
+`__data_start` and weak `data_start` symbols. The bundled CRT objects and
+nonshared fallback archive remain native objects even when the compiler itself
+is built with IPO/LTO.
+For dynamic and static links using compiler-rt with LLD 10 through 15,
+LFortran supplies a compatible `crtbegin` object that lets the unwinder
+use the ELF frame header. This avoids a frame relocation bug in those LLD versions.
+
+Packagers can set `-DLFORTRAN_COMPILER_RT_DIR=<directory>` at CMake
+configuration time to bundle `clang_rt.crtbegin.o`, `clang_rt.crtend.o`
+and `libclang_rt.builtins.a` with LFortran. Architecture suffixes such as
+`-x86_64` are accepted. The linker first checks `crt/` beside the LFortran
+runtime libraries. It also searches `lib/lfortran/crt` and Clang resource
+directories under the executable's prefix, `CONDA_PREFIX`, `PREFIX`, prefixes
+on `PATH`, `/usr/local` and `/usr`. It uses a complete set from one directory
+or falls back to the GCC toolchain. Default static links require GCC startup
+files, static libc and an unwinder.
+
+Use `--linker-crt=gcc` or `--linker-crt=compiler-rt` to select that runtime
+explicitly with system C startup files. When searching prefixes for GCC or
+Clang resource directories, the driver checks `CONDA_PREFIX`, `PREFIX`,
+parents of absolute `bin` directories on `PATH`, `/usr/local`, `/usr`, and
+finally the prefix of the installed `bin/lfortran` executable (following
+symlinks). `--sysroot=<dir>` selects a target C runtime. The GCC libraries
+are taken from the sysroot's own `usr/lib/gcc` or `lib/gcc`, or else from a
+GCC installation beside it. These options require the built-in Linux ELF linker.
+
+On macOS it links against
 `libSystem` from the SDK in `SDKROOT` or the one `xcrun` selects, for the
 release in `MACOSX_DEPLOYMENT_TARGET`. When that variable is unset, the
 minimum is the macOS version implied by the target triple, which is the

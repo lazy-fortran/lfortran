@@ -25,7 +25,7 @@ The site is built and deployed by the `build_xlfortran_jupyterlite` and
 The build runs on every push to `main`, release tags, and explicitly requested
 Exhaustive checks (a manual dispatch, for example on a PR branch in a fork).
 Deployment runs only on pushes to `main`. Ordinary PRs
-run Quick checks instead; they still build and test the standalone WASM compiler.
+run Quick checks instead; the standalone WASM compiler build (`Build LFortran to WASM`) also runs in Exhaustive checks.
 The full jobs run the same scripts the pixi tasks below wrap:
 
 | CI step | Local equivalent |
@@ -452,8 +452,10 @@ UTF-8 characters split between chunks are reassembled at the Jupyter boundary.
 Foreign code or child processes must still flush their own buffered output.
 
 `FortranEvaluator::execute()` remains synchronous and accepts only one active
-cell per process. Other execute requests still wait; this is not interruption
-support or a new slow-consumer policy. The threadless browser/WASM build keeps
+cell per process. Other execute requests still wait; streaming does not change
+the slow-consumer policy. Interrupting a native cell is described in
+{doc}`interactive_evaluation`; the browser kernel cannot interrupt a cell.
+The threadless browser/WASM build keeps
 its synchronous output barriers, not native live streaming.
 
 ### A note on rich display (`display_data`)

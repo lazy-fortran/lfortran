@@ -33,6 +33,7 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
     filename = test["filename"]
     show_verbose = "" if not verbose else "-v"
     tokens = is_included("tokens")
+    prescan = is_included("prescan")
     ast = is_included("ast")
     ast_indent = is_included("ast_indent")
     ast_disable_style_suggestion = is_included("ast_disable_style_suggestion")
@@ -88,6 +89,7 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
     c = is_included("c")
     is_cumulative_pass = is_included("cumulative")
     julia = is_included("julia")
+    lean = is_included("lean")
     gpu_cuda_kernel = is_included("gpu_cuda_kernel")
     gpu_metal_kernel = is_included("gpu_metal_kernel")
     gpu_offload_cuda = is_included("gpu_offload_cuda")
@@ -173,6 +175,15 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
             filename,
             "tokens",
             "lfortran --no-color --show-tokens {infile} -o {outfile}",
+            filename,
+            update_reference,
+            verify_hash,
+            extra_args)
+    if prescan:
+        run_test(
+            filename,
+            "prescan",
+            "lfortran --no-color --show-prescan {infile} -o {outfile}",
             filename,
             update_reference,
             verify_hash,
@@ -679,7 +690,7 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
     if llvm:
         if no_llvm:
             log.info(f"{filename} * llvm   SKIPPED as requested")
-        else:
+        elif compile_extrafiles("llvm"):
             run_test(
                 filename,
                 "llvm",
@@ -718,6 +729,13 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
 
     if julia:
         run_test(filename, "julia", "lfortran --no-color --show-julia {infile}",
+                filename,
+                update_reference,
+                verify_hash,
+                extra_args)
+
+    if lean:
+        run_test(filename, "lean", "lfortran --no-color --show-lean {infile}",
                 filename,
                 update_reference,
                 verify_hash,
@@ -820,7 +838,7 @@ def single_test(test: Dict, verbose: bool, no_llvm: bool, skip_run_with_dbg: boo
     if run_with_dbg:
         if skip_run_with_dbg:
             log.info(f"{filename} * run_with_dbg   SKIPPED as requested")
-        else:
+        elif compile_extrafiles("run_with_dbg"):
             run_test(
                 filename, "run_dbg",
                 "lfortran {infile} -g --no-color",

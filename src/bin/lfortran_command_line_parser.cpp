@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 #include <lfortran/utils.h>
@@ -54,6 +55,39 @@ namespace LCompilers::CommandLineInterface {
             if (!is_terminal(stream)) return false;
         }
         return true;
+    }
+
+    // The line length of `-ffixed-line-length-<value>` (`f_flag` is the flag
+    // without `-f`): `none` and 0 mean that the whole line is used, as in
+    // GFortran
+    static int parse_fixed_line_length(const std::string &f_flag,
+                                       const std::string &value) {
+        if (value == "none") return 0;
+        if (value.empty()) {
+            throw lc::LCompilersException(
+                "error: missing argument to '-ffixed-line-length-'");
+        }
+        long long n = 0;
+        for (char c : value) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
+                throw lc::LCompilersException(
+                    "error: argument to '-ffixed-line-length-' should be a "
+                    "non-negative integer or 'none' in '-f" + f_flag + "'");
+            }
+            n = n * 10 + (c - '0');
+            if (n > std::numeric_limits<int>::max()) {
+                throw lc::LCompilersException(
+                    "error: argument to '-ffixed-line-length-' is bigger "
+                    "than " + std::to_string(std::numeric_limits<int>::max())
+                    + " in '-f" + f_flag + "'");
+            }
+        }
+        if (n != 0 && n < 7) {
+            throw lc::LCompilersException(
+                "error: fixed-form line length must be at least 7 in '-f"
+                + f_flag + "'");
+        }
+        return static_cast<int>(n);
     }
 
     LFortranCommandLineParser::LFortranCommandLineParser(std::vector<std::string> &args)
@@ -280,6 +314,9 @@ namespace LCompilers::CommandLineInterface {
         bool disable_error_banner = false;
         bool disable_realloc_lhs = false;
         std::string fpe_traps_str;
+        std::vector<std::string> defines;
+        std::vector<std::string> undefines;
+        std::vector<std::string> mcmodel_args;
 
         // Standard options compatible with gfortran, gcc or clang
         // We follow the established conventions
@@ -300,10 +337,11 @@ namespace LCompilers::CommandLineInterface {
         app.add_option("-I", compiler_options.po.include_dirs, "Include path")->allow_extra_args(false);
         app.add_option("-J", compiler_options.po.mod_files_dir, "Where to save mod files");
         app.add_flag("-g", compiler_options.emit_debug_info, "Compile with debugging information");
-        app.add_option("-D", compiler_options.c_preprocessor_defines, "Define <macro>=<value> (or 1 if <value> omitted)")->allow_extra_args(false);
+        CLI::Option *define_option = app.add_option("-D", defines, "Define <macro>=<value> (or 1 if <value> omitted)")->allow_extra_args(false);
+        CLI::Option *undefine_option = app.add_option("-U", undefines, "Undefine <macro>; -D and -U options apply in command line order")->allow_extra_args(false);
         app.add_flag("--version", opts.arg_version, "Display compiler version information");
         app.add_option("-W", opts.linker_flags, "Linker flags")->allow_extra_args(false);
-        app.add_option("-f", opts.f_flags, "All `-f*` flags (only -fPIC, -fPIE & -fdefault-integer-8 supported for now)")->allow_extra_args(false);
+        app.add_option("-f", opts.f_flags, "All `-f*` flags (only -fPIC, -fPIE, -fdefault-integer-8, -fdefault-real-8, -fdefault-double-8 & -ffixed-line-length-<n|none> supported for now)")->allow_extra_args(false);
         app.add_option("-O", opts.O_flags, "Optimization level (ignored for now)")->allow_extra_args(false);
         app.add_option("--fpe-trap", fpe_traps_str, "Enable floating point exception trapping. Comma-separated list of: invalid, zero, overflow, underflow, inexact, denormal");
 
@@ -372,6 +410,7 @@ namespace LCompilers::CommandLineInterface {
         app.add_flag("--show-asm", opts.show_asm, "Show assembly for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-wat", opts.show_wat, "Show WAT (WebAssembly Text Format) and exit")->group(group_output_debugging_options);
         app.add_flag("--show-julia", opts.show_julia, "Show Julia translation source for the given file and exit")->group(group_output_debugging_options);
+        app.add_flag("--show-lean", opts.show_lean, "Show Lean 4 translation source for the given file and exit (prototype)")->group(group_output_debugging_options);
         app.add_flag("--show-gpu-kernel-source", opts.show_gpu_kernel_source, "Show the GPU kernel source for the backend selected by --gpu and exit")->group(group_output_debugging_options);
         app.add_flag("--show-fortran", opts.show_fortran, "Show Fortran translation source for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-stacktrace", compiler_options.show_stacktrace, "Show internal stacktrace on compiler errors")->group(group_output_debugging_options);
@@ -395,19 +434,22 @@ namespace LCompilers::CommandLineInterface {
             ->capture_default_str()->group(group_pass_transformation_options);
 
         // Backend and code generation-related flags
-        app.add_option("--backend", opts.arg_backend, "Select a backend (llvm, c, cpp, x86, wasm, fortran, mlir)")->capture_default_str()->group(group_backend_codegen_options);
+        app.add_option("--backend", opts.arg_backend, "Select a backend (llvm, c, cpp, x86, wasm, fortran, mlir, lean)")->capture_default_str()->group(group_backend_codegen_options);
         app.add_flag("--openmp", compiler_options.openmp, "Enable openmp")->group(group_backend_codegen_options);
-        app.add_flag("--openmp-lib-dir", compiler_options.openmp_lib_dir, "Pass path to openmp library")->capture_default_str()->group(group_backend_codegen_options);
+        app.add_flag("--openmp-lib-dir", compiler_options.openmp_lib_dir, "Pass path to openmp library (overrides LFORTRAN_OPENMP_LIB_DIR)")->capture_default_str()->group(group_backend_codegen_options);
         app.add_flag("--rtlib", compiler_options.rtlib, "Include the full runtime library in the LLVM output")->group(group_backend_codegen_options);
         app.add_flag("--separate-compilation", compiler_options.separate_compilation, "Generate object code into .o files")->group(group_backend_codegen_options);
         app.add_flag("--static", opts.static_link, "Create a static executable")->group(group_backend_codegen_options);
         app.add_flag("--shared", opts.shared_link, "Create a shared executable")->group(group_backend_codegen_options);
         app.add_flag("--linker", opts.linker, "Linker for the LLVM backend. The default on Linux and macOS is the built-in LLD. clang and gcc select an external compiler driver")->capture_default_str()->group(group_backend_codegen_options);
         app.add_flag("--linker-path", opts.linker_path, "Use the linker from this path")->capture_default_str()->group(group_backend_codegen_options);
+        app.add_option("--linker-crt", opts.linker_crt, "C runtime startup and builtins for the built-in Linux LLD linker: lfortran (default, bundled or installed compiler-rt with GCC fallback), gcc, or compiler-rt")->capture_default_str()->group(group_backend_codegen_options);
+        app.add_option("--sysroot", opts.sysroot, "Use a third-party sysroot directory for C runtime startup files and libraries when linking with the built-in LLD linker")->capture_default_str()->group(group_backend_codegen_options);
         app.add_option("--target", compiler_options.target, "Generate code for the given target")->capture_default_str()->group(group_backend_codegen_options);
         app.add_option("--march", compiler_options.march, "Generate code for the selected instruction-set architecture (`native` for the host)")->group(group_backend_codegen_options);
         app.add_option("--mcpu", compiler_options.mcpu, "Generate and tune code for the selected CPU (`native` for the host)")->group(group_backend_codegen_options);
         app.add_option("--mtune", compiler_options.mtune, "Tune code for the selected CPU without changing the instruction set (`native` for the host)")->group(group_backend_codegen_options);
+        app.add_option("--mcmodel", mcmodel_args, "Select the LLVM code model (tiny, small, kernel, medium, large)")->allow_extra_args(false)->group(group_backend_codegen_options);
         app.add_flag("--print-targets", opts.print_targets, "Print the registered targets")->group(group_backend_codegen_options);
         app.add_flag("--print-c-include-dir", opts.print_c_include_dir, "Print the directory containing ISO_Fortran_binding.h")->group(group_backend_codegen_options);
         app.add_flag("--wasm-html", compiler_options.wasm_html, "Generate HTML file using emscripten for LLVM->WASM")->group(group_backend_codegen_options);
@@ -452,6 +494,7 @@ namespace LCompilers::CommandLineInterface {
         app.add_flag("--interactive-parse", compiler_options.interactive, "Use interactive parse")->group(group_miscellaneous_options);
         app.add_flag("--verbose", compiler_options.po.verbose, "Print debugging statements")->group(group_miscellaneous_options);
         app.add_flag("--fast", compiler_options.po.fast, "Best performance (disable strict standard compliance)")->group(group_miscellaneous_options);
+        app.add_flag("--fast-safe", compiler_options.po.fast_safe, "Optimizations of --fast, with runtime checks on")->group(group_miscellaneous_options);
         app.add_flag("--no-fast-math", compiler_options.po.no_fast_math, "Disable fast-math optimizations (preserve NaN/Inf semantics)")->group(group_miscellaneous_options);
         app.add_flag("--realloc-lhs-arrays", compiler_options.po.realloc_lhs_arrays, "Reallocate left hand side automatically for arrays")->group(group_miscellaneous_options);
         app.add_flag("--disable-realloc-lhs-arrays", disable_realloc_lhs, "Disables reallocating left hand side automatically for arrays")->group(group_miscellaneous_options);
@@ -459,8 +502,8 @@ namespace LCompilers::CommandLineInterface {
         app.add_flag("--stack-arrays", compiler_options.po.stack_arrays, "Allocate memory for arrays on stack")->group(group_miscellaneous_options);
         app.add_flag("--descriptor-index-64", compiler_options.descriptor_index_64, "Use 64-bit indices in array descriptors (implied by -fdefault-integer-8)")->group(group_miscellaneous_options);
         app.add_flag("--detect-leaks", compiler_options.detect_leaks, "Print a memory leak report")->group(group_miscellaneous_options);
-        app.add_flag("--array-bounds-checking", compiler_options.po.bounds_checking, "Enables runtime array bounds checking")->group(group_miscellaneous_options);
-        app.add_flag("--no-array-bounds-checking", disable_bounds_checking, "Disables runtime array bounds checking")->group(group_miscellaneous_options);
+        CLI::Option *array_bounds_checking = app.add_flag("--array-bounds-checking", compiler_options.po.bounds_checking, "Enables runtime array bounds checking")->group(group_miscellaneous_options);
+        CLI::Option *no_array_bounds_checking = app.add_flag("--no-array-bounds-checking", disable_bounds_checking, "Disables runtime array bounds checking")->group(group_miscellaneous_options);
         app.add_flag("--strict-array-bounds-checking", compiler_options.po.strict_bounds_checking, "Enables strict runtime array bounds checking: Array passed into subroutine must exactly match the expected size")->group(group_miscellaneous_options);
 
         // LSP specific options
@@ -483,6 +526,50 @@ namespace LCompilers::CommandLineInterface {
             app.parse(argc, argv);
         } else {
             app.parse(args);
+        }
+
+        // Keep the -D and -U options in command line order, which the
+        // parse order has: one entry per option value
+        size_t n_defines = 0;
+        size_t n_undefines = 0;
+        for (const CLI::Option *option : app.parse_order()) {
+            if (option == define_option) {
+                compiler_options.c_preprocessor_macro_options.push_back(
+                    {false, defines[n_defines++]});
+            } else if (option == undefine_option) {
+                compiler_options.c_preprocessor_macro_options.push_back(
+                    {true, undefines[n_undefines++]});
+            }
+        }
+
+        // Validate every --mcmodel value in command line order; the last one
+        // wins
+        for (const std::string &value : mcmodel_args) {
+            if (value == "tiny") {
+                compiler_options.code_model = lc::CodeModel::Tiny;
+            } else if (value == "small") {
+                compiler_options.code_model = lc::CodeModel::Small;
+            } else if (value == "kernel") {
+                compiler_options.code_model = lc::CodeModel::Kernel;
+            } else if (value == "medium") {
+                compiler_options.code_model = lc::CodeModel::Medium;
+            } else if (value == "large") {
+                compiler_options.code_model = lc::CodeModel::Large;
+            } else if (value.empty()) {
+                throw lc::LCompilersException(
+                    "missing code model value in `--mcmodel`; "
+                    "valid values are: tiny, small, kernel, medium, large");
+            } else {
+                throw lc::LCompilersException(
+                    "unsupported code model '" + value
+                    + "'; valid values are: tiny, small, kernel, medium, large");
+            }
+        }
+
+        if (compiler_options.code_model != lc::CodeModel::Default
+                && opts.arg_backend != "llvm" && opts.arg_backend != "mlir") {
+            throw lc::LCompilersException(
+                "`--mcmodel` requires an LLVM-based backend");
         }
 
         if (!opts.emscripten_settings.empty()
@@ -571,7 +658,27 @@ namespace LCompilers::CommandLineInterface {
             );
         }
 
-        if (disable_bounds_checking || compiler_options.po.fast) {
+        if (compiler_options.po.fast && compiler_options.po.fast_safe) {
+            throw lc::LCompilersException(
+                "error: --fast and --fast-safe cannot be used together");
+        }
+        // --fast-safe is the optimization pipeline of --fast. The checks and
+        // the facts that a runtime error cannot happen stay as in Debug.
+        if (compiler_options.po.fast_safe) {
+            compiler_options.po.fast = true;
+        }
+        bool explicit_bounds_on = array_bounds_checking->count() > 0;
+        bool explicit_bounds_off = no_array_bounds_checking->count() > 0;
+        if (explicit_bounds_on && explicit_bounds_off) {
+            throw lc::LCompilersException(
+                "error: --array-bounds-checking and --no-array-bounds-checking"
+                " cannot be used together");
+        }
+        // An explicit bounds flag wins over the mode. Otherwise --fast turns
+        // every check off and --fast-safe leaves them on.
+        if (explicit_bounds_off ||
+                (!explicit_bounds_on && compiler_options.po.fast
+                    && !compiler_options.po.fast_safe)) {
             compiler_options.po.bounds_checking = false;
             compiler_options.po.strict_bounds_checking = false;
         }
@@ -666,6 +773,20 @@ namespace LCompilers::CommandLineInterface {
             }
         }
 
+        for (const std::string &w_flag : opts.linker_flags) {
+            if (startswith(w_flag, "error=") || startswith(w_flag, "no-error=")) {
+                size_t eq_pos = w_flag.find('=');
+                std::string warning_name = w_flag.substr(eq_pos + 1);
+                if (warning_name.empty()) {
+                    throw lc::LCompilersException(
+                        "error: missing warning name in '-W" + w_flag + "'");
+                }
+                throw lc::LCompilersException(
+                    "error: unknown warning option '-W" + warning_name
+                    + "' in '-W" + w_flag + "'");
+            }
+        }
+
         for (auto &f_flag : opts.f_flags) {
             if (f_flag == "PIC" || f_flag == "PIE") {
                 // Position Independent Code / Position Independent Executable
@@ -674,6 +795,18 @@ namespace LCompilers::CommandLineInterface {
                 compiler_options.po.default_integer_kind = 8;
                 compiler_options.descriptor_index_64 = true;
                 compiler_options.po.descriptor_index_64 = true;
+            } else if (f_flag == "default-real-8") {
+                compiler_options.po.default_real_kind = 8;
+            } else if (f_flag == "default-double-8") {
+                // Accepted so a build can pass the flag. Double precision
+                // stays kind 8. -fdefault-real-8 does not promote it to
+                // kind 16.
+                compiler_options.po.default_double_kind = 8;
+            } else if (startswith(f_flag, "fixed-line-length-")) {
+                // Only affects fixed-form source; it does not select it
+                compiler_options.fixed_form_line_length =
+                    parse_fixed_line_length(f_flag,
+                        f_flag.substr(std::string("fixed-line-length-").size()));
             } else {
                 throw lc::LCompilersException(
                     "The flag `-f" + f_flag + "` is not supported"

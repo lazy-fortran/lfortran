@@ -24,7 +24,24 @@ namespace LCompilers {
 
     namespace LLVMArrUtils {
 
+        /*
+        * The largest size in bytes of a fixed-size array, or of a
+        * fixed-size array temporary, that can be reserved on the stack
+        * in the entry block of its function, where a recursive procedure
+        * pays for it in every invocation.
+        */
+        constexpr uint64_t MAX_STACK_ARRAY_SIZE = 32 * 1024;
+
+        /*
+        * The value of the version member of every C descriptor LFortran
+        * creates: CFI_VERSION of LFortran's ISO_Fortran_binding.h, which
+        * defines the descriptor layout (F2023 18.5.3 p2).
+        */
+        llvm::ConstantInt* cfi_version(llvm::LLVMContext &context);
+
         llvm::Value* lfortran_malloc(llvm::LLVMContext &context, llvm::Module &module,
+                llvm::IRBuilder<> &builder, llvm::Value* arg_size);
+        llvm::Value* lfortran_arena_alloc(llvm::LLVMContext &context, llvm::Module &module,
                 llvm::IRBuilder<> &builder, llvm::Value* arg_size);
         llvm::Value* lfortran_realloc(llvm::LLVMContext &context, llvm::Module &module,
                 llvm::IRBuilder<> &builder, llvm::Value* ptr, llvm::Value* arg_size);
@@ -141,7 +158,8 @@ namespace LCompilers {
                 void fill_array_details(
                     llvm::Type* arr_ty, llvm::Value* arr, llvm::Type* llvm_data_type, int n_dims,
                     std::vector<std::pair<llvm::Value*, llvm::Value*>>& llvm_dims,
-                    llvm::Module* module, bool reserve_data_memory=true) = 0;
+                    llvm::Module* module, bool reserve_data_memory=true,
+                    bool use_arena=false) = 0;
 
                 virtual
                 void fill_array_details(ASR::expr_t* src_expr, ASR::symbol_t* dest_type_declaration,
@@ -158,7 +176,8 @@ namespace LCompilers {
                     std::vector<std::pair<llvm::Value*, llvm::Value*>>& llvm_dims, llvm::Value* string_len,
                     ASR::symbol_t* variable_declaration, llvm::Module* module, 
                     ASR::symbol_t* allocated_subclass=nullptr, bool realloc=false,
-                    ASR::ttype_t* alloc_type=nullptr) = 0;
+                    ASR::ttype_t* alloc_type=nullptr,
+                    std::function<llvm::Value*(llvm::Value*)> custom_alloc=nullptr) = 0;
 
                 virtual
                 void fill_dimension_descriptor(llvm::Type* type,llvm::Value* arr, int n_dims) = 0;
@@ -249,6 +268,15 @@ namespace LCompilers {
                 virtual
                 llvm::Value* get_offset(llvm::Type* type, llvm::Value* dim_des, bool load=true) = 0;
 
+                virtual
+                llvm::Value* get_folded_offset(llvm::Type* type, llvm::Value* arr, bool load=true) = 0;
+
+                virtual
+                void update_folded_offset(llvm::Type* type, llvm::Value* arr, int n_dims) = 0;
+
+                virtual
+                void update_folded_offset_dynamic(llvm::Type* type, llvm::Value* arr, llvm::Value* n_dims) = 0;
+
                 /*
                 * Returns lower bound in the input
                 * dimension descriptor according to the rules
@@ -314,6 +342,11 @@ namespace LCompilers {
                 * Returns the indexed element
                 * in the input dimension descriptor array according
                 * to the rules implemented by current class.
+                * When data_only or is_fixed_size is true and
+                * is_unbounded_pointer_to_data is false, llvm_diminfo holds
+                * (start, size) pairs for each dimension; a null size is only
+                * permitted on the last dimension (assumed-size array), where
+                * only the lower bound is checked.
                 */
                 virtual
                 llvm::Value* get_single_element(llvm::Type *type, llvm::Value* array,
@@ -340,7 +373,8 @@ namespace LCompilers {
                                      llvm::Type* result_desc_type = nullptr,
                                      llvm::Value* order = nullptr,
                                      ASR::expr_t* order_expr = nullptr,
-                                     llvm::Value* result = nullptr) = 0;
+                                     llvm::Value* result = nullptr,
+                                     ASR::ttype_t* asr_result_type = nullptr) = 0;
 
                 virtual
                 void copy_array(llvm::Type* src_ty, llvm::Value* src, llvm::Type* dest_ty, llvm::Value* dest,
@@ -403,13 +437,16 @@ namespace LCompilers {
                     llvm::Type* internal_type,
                     llvm::Type* el_type, llvm::Value* cfi_desc,
                     int n_dims, uint64_t elem_size,
-                    llvm::Value* internal_desc = nullptr) = 0;
+                    llvm::Value* internal_desc = nullptr,
+                    bool runtime_elem_len = false,
+                    bool reset_lower_bounds_to_one = false) = 0;
 
                 virtual
                 void cfi_to_internal_string(
                     llvm::Type* internal_type, llvm::Type* str_desc_type,
                     llvm::Value* cfi_desc, int n_dims,
-                    llvm::Value* internal_desc) = 0;
+                    llvm::Value* internal_desc,
+                    bool reset_lower_bounds_to_one = false) = 0;
 
                 virtual
                 void push_data_array_args(
@@ -434,12 +471,6 @@ namespace LCompilers {
                 static constexpr int DIM_EXTENT      = 1;
                 static constexpr int DIM_STRIDE      = 2;  // sm (stride multiplier)
 
-            private:
-
-                llvm::LLVMContext& context;
-                LLVMUtils* llvm_utils;
-                llvm::IRBuilder<>* builder;
-
                 // CFI_cdesc_t-compatible field indices
                 static constexpr int FIELD_BASE_ADDR   = 0;  // element_type*
                 static constexpr int FIELD_ELEM_LEN    = 1;  // i64
@@ -448,8 +479,15 @@ namespace LCompilers {
                 static constexpr int FIELD_TYPE        = 4;  // i8
                 static constexpr int FIELD_ATTRIBUTE   = 5;  // i8
                 static constexpr int FIELD_EXTRA       = 6;  // i8 (reserved)
-                static constexpr int FIELD_OFFSET      = 7;  // i64
-                static constexpr int FIELD_DIMS        = 8;  // [rank x {i64,i64,i64}]
+                static constexpr int FIELD_OFFSET        = 7;  // i64
+                static constexpr int FIELD_FOLDED_OFFSET = 8;  // i64: offset - sum(lbound_k * stride_k)
+                static constexpr int FIELD_DIMS          = 9;  // [rank x {i64,i64,i64}]
+
+            private:
+
+                llvm::LLVMContext& context;
+                LLVMUtils* llvm_utils;
+                llvm::IRBuilder<>* builder;
 
                 llvm::Type* index_type;  // always i64 for descriptor indices
                 llvm::StructType* dim_des;
@@ -462,8 +500,13 @@ namespace LCompilers {
 
                 llvm::Value* cmo_convertor_single_element(
                     llvm::Type* type, llvm::Value* arr, std::vector<llvm::Value*>& m_args,
-                    int n_args, bool check_for_bounds, LocationManager& lm, std::string array_name = "", std::string infile = "", Location loc = {0, 0});
+                    int n_args, bool check_for_bounds, LocationManager& lm, std::string array_name = "", std::string infile = "", Location loc = {0, 0},
+                    bool unit_first_stride = false,
+                    llvm::Value** invariant_part = nullptr);
 
+                // When is_unbounded_pointer_to_data is false, llvm_diminfo holds
+                // (start, size) pairs; a null size is only permitted on the
+                // last dimension (assumed-size array) and checks only its lower bound.
                 llvm::Value* cmo_convertor_single_element_data_only(
                     llvm::Value** llvm_diminfo, std::vector<llvm::Value*>& m_args,
                     int n_args, bool check_for_bounds, LocationManager& lm, bool is_unbounded_pointer_to_data = false, std::string array_name = "", std::string infile = "", Location loc = {0, 0});
@@ -517,7 +560,8 @@ namespace LCompilers {
                 void fill_array_details(
                     llvm::Type* arr_ty, llvm::Value* arr, llvm::Type* llvm_data_type, int n_dims,
                     std::vector<std::pair<llvm::Value*, llvm::Value*>>& llvm_dims,
-                    llvm::Module* module, bool reserve_data_memory=true);
+                    llvm::Module* module, bool reserve_data_memory=true,
+                    bool use_arena=false);
 
                 virtual
                 void fill_array_details(ASR::expr_t* src_expr, ASR::symbol_t* dest_type_declaration,
@@ -530,7 +574,8 @@ namespace LCompilers {
                     std::vector<std::pair<llvm::Value*, llvm::Value*>>& llvm_dims, llvm::Value* string_len,
                     ASR::symbol_t* variable_declaration, llvm::Module* module, 
                     ASR::symbol_t* allocated_subclass=nullptr, bool realloc=false,
-                    ASR::ttype_t* alloc_type=nullptr);
+                    ASR::ttype_t* alloc_type=nullptr,
+                    std::function<llvm::Value*(llvm::Value*)> custom_alloc=nullptr);
 
                 virtual
                 void fill_dimension_descriptor(llvm::Type* type, llvm::Value* arr, int n_dims);
@@ -600,6 +645,15 @@ namespace LCompilers {
                 llvm::Value* get_offset(llvm::Type* type, llvm::Value* dim_des, bool load=true);
 
                 virtual
+                llvm::Value* get_folded_offset(llvm::Type* type, llvm::Value* arr, bool load=true);
+
+                virtual
+                void update_folded_offset(llvm::Type* type, llvm::Value* arr, int n_dims);
+
+                virtual
+                void update_folded_offset_dynamic(llvm::Type* type, llvm::Value* arr, llvm::Value* n_dims);
+
+                virtual
                 llvm::Value* get_lower_bound(llvm::Value* dim_des, bool load=true);
 
                 virtual
@@ -647,7 +701,8 @@ namespace LCompilers {
                                      llvm::Type* result_desc_type = nullptr,
                                      llvm::Value* order = nullptr,
                                      ASR::expr_t* order_expr = nullptr,
-                                     llvm::Value* result = nullptr);
+                                     llvm::Value* result = nullptr,
+                                     ASR::ttype_t* asr_result_type = nullptr);
 
                 virtual
                 void copy_array(llvm::Type* src_ty, llvm::Value* src, llvm::Type* dest_ty, llvm::Value* dest,
@@ -694,12 +749,14 @@ namespace LCompilers {
                 static constexpr int CFI_FIELD_ATTRIBUTE   = 5;
                 static constexpr int CFI_FIELD_EXTRA       = 6;
                 static constexpr int CFI_FIELD_DIMS        = 7;
+                static constexpr int CFI_ATTRIBUTE_OTHER   = 0;
 
                 // Get or create the CFI struct type (no offset field)
                 llvm::StructType* get_cfi_type(llvm::Type* el_type, int n_dims);
 
                 // Convert an internal descriptor to a CFI descriptor:
-                // folds offset into base_addr, converts strides to bytes.
+                // folds offset into base_addr, converts strides to bytes,
+                // and sets lower_bound=0 for CFI_attribute_other (F2018 18.5.3).
                 llvm::Value* internal_to_cfi(
                     llvm::Type* internal_type, llvm::Value* internal_desc,
                     llvm::Type* el_type, int n_dims, llvm::Value* elem_size,
@@ -711,11 +768,19 @@ namespace LCompilers {
                 // internal_type: the cached internal struct type to use for the alloca.
                 // internal_desc: an existing internal descriptor to write into;
                 // when null, a new one is allocated.
+                // runtime_elem_len: divide the byte strides by the C
+                // descriptor's elem_len (0 counts as 1) instead of elem_size,
+                // for an element type whose size is known only at run time.
+                // reset_lower_bounds_to_one: when true (for nonallocatable
+                // nonpointer bind(C) dummies), sets internal lower bounds to 1
+                // instead of copying the 0-based CFI lower bounds.
                 llvm::Value* cfi_to_internal(
                     llvm::Type* internal_type,
                     llvm::Type* el_type, llvm::Value* cfi_desc,
                     int n_dims, uint64_t elem_size,
-                    llvm::Value* internal_desc = nullptr);
+                    llvm::Value* internal_desc = nullptr,
+                    bool runtime_elem_len = false,
+                    bool reset_lower_bounds_to_one = false);
 
                 // Write a CFI character array descriptor back into an
                 // existing internal one: its string_descriptor takes the
@@ -724,7 +789,8 @@ namespace LCompilers {
                 void cfi_to_internal_string(
                     llvm::Type* internal_type, llvm::Type* str_desc_type,
                     llvm::Value* cfi_desc, int n_dims,
-                    llvm::Value* internal_desc);
+                    llvm::Value* internal_desc,
+                    bool reset_lower_bounds_to_one = false);
 
                 void push_data_array_args(
                     ASR::ttype_t* val_type, ASR::expr_t* val_expr,

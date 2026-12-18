@@ -136,6 +136,7 @@
                                     ()
                                     10 toml_structure
                                     []
+                                    ()
                                 ),
                             toml_structure:
                                 (Struct
@@ -174,6 +175,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     tomlf_structure_base
@@ -407,8 +409,8 @@
                                     )]
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             new:
@@ -495,8 +497,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             toml_array:
@@ -576,6 +578,7 @@
                                     ()
                                     2 toml_value
                                     []
+                                    ()
                                 ),
                             toml_ordered:
                                 (ExternalSymbol
@@ -717,7 +720,7 @@
                                                     )
                                                     ()
                                                     Source
-                                                    Private
+                                                    Public
                                                     Required
                                                     .false.
                                                     .false.
@@ -753,6 +756,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     tomlf_type_value

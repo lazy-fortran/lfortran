@@ -27,12 +27,17 @@ subroutine mod_bump(v)
 end subroutine mod_bump
 
 subroutine mod_remote(v)
+    integer(4) :: __caf_buffer
+    integer(4) :: __caf_image
     integer(4), intent(out) :: v
     __module_coarrays_50_m_mod_remote_i__coarray_ptr = __module_coarrays_50_m_mod_remote_i__coarray_ptr + lcompilers_pri&
         f_this_image()
     call __module_prif_prif_sync_all()
-    v = lcompilers_prif_get_integer(4)(__module_coarrays_50_m_mod_remote_i__coarray_handle, [int(1, kind=8)], int(0,&
-         kind=8))
+    call __module_prif_prif_initial_team_index(__module_coarrays_50_m_mod_remote_i__coarray_handle, [int(1, kind=8)],&
+         __caf_image)
+    call __module_prif_prif_get(__caf_image, __module_coarrays_50_m_mod_remote_i__coarray_handle, 0_8,&
+         c_loc(__caf_buffer), 4_8)
+    v = __caf_buffer
 end subroutine mod_remote
 
 end module coarrays_50_m
@@ -61,28 +66,28 @@ call __module_prif_prif_sync_all()
 if (lcompilers_prif_this_image() /= 2) then
     call mod_bump(a)
     if (a /= 101) then
-        error stop
+        call __module_prif_prif_error_stop(.false., 1)
     end if
     call mod_bump(b)
     if (b /= 102) then
-        error stop
+        call __module_prif_prif_error_stop(.false., 2)
     end if
     call int_bump(a)
     if (a /= 201) then
-        error stop
+        call __module_prif_prif_error_stop(.false., 3)
     end if
     call int_bump(b)
     if (b /= 202) then
-        error stop
+        call __module_prif_prif_error_stop(.false., 4)
     end if
 end if
 call mod_remote(a)
 if (a /= 501) then
-    error stop
+    call __module_prif_prif_error_stop(.false., 5)
 end if
 call int_remote(b)
 if (b /= 601) then
-    error stop
+    call __module_prif_prif_error_stop(.false., 6)
 end if
 if (lcompilers_prif_this_image() == 1) then
     print *, "ok"
@@ -117,10 +122,14 @@ subroutine int_bump(v)
 end subroutine int_bump
 
 subroutine int_remote(v)
+    integer(4) :: __caf_buffer
+    integer(4) :: __caf_image
     integer(4), intent(out) :: v
     __cac_i__coarray_ptr1 = __cac_i__coarray_ptr1 + lcompilers_prif_this_image()
     call __module_prif_prif_sync_all()
-    v = lcompilers_prif_get_integer(4)(__cac_i__coarray_handle1, [int(1, kind=8)], int(0, kind=8))
+    call __module_prif_prif_initial_team_index(__cac_i__coarray_handle1, [int(1, kind=8)], __caf_image)
+    call __module_prif_prif_get(__caf_image, __cac_i__coarray_handle1, 0_8, c_loc(__caf_buffer), 4_8)
+    v = __caf_buffer
 end subroutine int_remote
 
 interface
@@ -136,6 +145,14 @@ interface
         integer(4), intent(out), optional :: stat
         integer(8), dimension(:), intent(in) :: ucobounds
     end subroutine __module_prif_prif_allocate_coarray
+end interface
+
+interface
+    subroutine __module_prif_prif_error_stop(quiet, stop_code_int, stop_code_char)
+        logical(1), intent(in) :: quiet
+        character(len=*, kind=1), intent(in), optional :: stop_code_char
+        integer(4), intent(in), optional :: stop_code_int
+    end subroutine __module_prif_prif_error_stop
 end interface
 
 interface
@@ -190,17 +207,8 @@ interface
     end subroutine __module_prif_prif_this_image_no_coarray
 end interface
 
-integer(4) function lcompilers_prif_get_integer(4)(coarray_handle, sub, offset) result(result)
-    type(prif_coarray_handle), intent(in) :: coarray_handle
-    integer(4) :: image_num
-    integer(8), intent(in), value :: offset
-    integer(8), dimension(:), intent(in), value :: sub
-    call __module_prif_prif_initial_team_index(coarray_handle, sub, image_num)
-    call __module_prif_prif_get(image_num, coarray_handle, offset, c_loc(result), 4_8)
-end function lcompilers_prif_get_integer(4)
-
 integer(4) function lcompilers_prif_this_image()
-    call __module_prif_prif_this_image_no_coarray(lcompilers_prif_this_image)
+    call __module_prif_prif_this_image_no_coarray(this_image=lcompilers_prif_this_image)
 end function lcompilers_prif_this_image
 
 interface

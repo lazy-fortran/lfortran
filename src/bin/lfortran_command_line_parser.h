@@ -53,6 +53,7 @@ namespace LCompilers::CommandLineInterface {
         bool show_asm = false;
         bool show_wat = false;
         bool show_julia = false;
+        bool show_lean = false;
         bool show_gpu_kernel_source = false;
         bool show_fortran = false;
         bool static_link = false;
@@ -67,6 +68,8 @@ namespace LCompilers::CommandLineInterface {
         std::string connect;
         std::string linker{""};
         std::string linker_path{""};
+        std::string linker_crt;
+        std::string sysroot{""};
         bool print_targets = false;
         bool clean_temp = false;
         bool save_temps = false;

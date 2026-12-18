@@ -270,8 +270,8 @@
                                                     )]
                                                     ()
                                                     Public
-                                                    .true.
-                                                    .true.
+                                                    .false.
+                                                    .false.
                                                     ()
                                                 ),
                                             resize:
@@ -413,8 +413,8 @@
                                                     []
                                                     ()
                                                     Public
-                                                    .true.
-                                                    .true.
+                                                    .false.
+                                                    .false.
                                                     ()
                                                 )
                                         })
@@ -444,8 +444,8 @@
                                     []
                                     ()
                                     Public
-                                    .true.
-                                    .true.
+                                    .false.
+                                    .false.
                                     ()
                                 ),
                             tfc:
@@ -529,6 +529,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 ),
                             toml_tokenizer:
                                 (Struct
@@ -567,6 +568,7 @@
                                     ()
                                     ()
                                     []
+                                    ()
                                 )
                         })
                     modules_40_tomlf_de_tokenizer
