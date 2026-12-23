@@ -922,17 +922,35 @@ namespace LCompilers {
         }
 
         llvm::Value* SimpleCMODescriptor::get_pointer_to_data(llvm::Type* type, llvm::Value* arr) {
+#if LLVM_VERSION_MAJOR < 15
+            if (arr->getType()->getPointerElementType() != type &&
+                arr->getType() == type->getPointerTo()->getPointerTo()) {
+                arr = llvm_utils->CreateLoad2(type->getPointerTo(), arr);
+            }
+#endif
             return llvm_utils->create_gep2(type, arr, FIELD_BASE_ADDR);
         }
 
         llvm::Value* SimpleCMODescriptor::get_pointer_to_data(ASR::expr_t* arr_expr, ASR::ttype_t* arr_type, llvm::Value* arr, llvm::Module* module) {
             llvm::Type* actual_type = llvm_utils->get_type_from_ttype_t_util(arr_expr,
                 ASRUtils::type_get_past_allocatable_pointer(arr_type), module);
+#if LLVM_VERSION_MAJOR < 15
+            if (arr->getType()->getPointerElementType() != actual_type &&
+                arr->getType() == actual_type->getPointerTo()->getPointerTo()) {
+                arr = llvm_utils->CreateLoad2(actual_type->getPointerTo(), arr);
+            }
+#endif
             return llvm_utils->create_gep2(actual_type, arr, FIELD_BASE_ADDR);
         }
 
 
         llvm::Value* SimpleCMODescriptor::get_offset(llvm::Type* type, llvm::Value* arr, bool load) {
+#if LLVM_VERSION_MAJOR < 15
+            if (arr->getType()->getPointerElementType() != type &&
+                arr->getType() == type->getPointerTo()->getPointerTo()) {
+                arr = llvm_utils->CreateLoad2(type->getPointerTo(), arr);
+            }
+#endif
             llvm::Value* offset = llvm_utils->create_gep2(type, arr, FIELD_OFFSET);
             if( !load ) {
                 return offset;

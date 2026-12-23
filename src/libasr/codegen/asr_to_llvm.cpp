@@ -19271,6 +19271,13 @@ public:
                             bc->m_source, bc_src_type_unwrapped, module.get());
                         llvm::Type* llvm_src_elem_type = llvm_utils->get_type_from_ttype_t_util(
                             bc->m_source, ASRUtils::extract_type(bc_src_type), module.get());
+#if LLVM_VERSION_MAJOR < 15
+                        if (src_ptr->getType() == llvm_src_arr_type->getPointerTo()->getPointerTo()) {
+                            src_ptr = llvm_utils->CreateLoad2(
+                                llvm_src_arr_type->getPointerTo(), src_ptr);
+                            src_desc = src_ptr;
+                        }
+#endif
                         src_ptr = llvm_utils->create_gep2(llvm_src_arr_type, src_ptr, 0);
                         src_ptr = builder->CreateLoad(
                             llvm_src_elem_type->getPointerTo(), src_ptr);
@@ -20479,6 +20486,15 @@ public:
                     llvm::ConstantInt::get(context, llvm::APInt(32, data_size)));
                 builder->CreateMemCpy(target, llvm::MaybeAlign(), value, llvm::MaybeAlign(), llvm_size);
             } else if( is_value_descriptor_based_array && is_target_fixed_sized_array ) {
+#if LLVM_VERSION_MAJOR < 15
+                {
+                    llvm::Type* val_desc_t = llvm_utils->get_type_from_ttype_t_util(
+                        x.m_value, ASRUtils::type_get_past_allocatable_pointer(value_type), module.get());
+                    if (value->getType() == val_desc_t->getPointerTo()->getPointerTo()) {
+                        value = llvm_utils->CreateLoad2(val_desc_t->getPointerTo(), value);
+                    }
+                }
+#endif
                 value = llvm_utils->CreateLoad2(value_el_type->getPointerTo(), arr_descr->get_pointer_to_data(x.m_value, value_type, value, module.get()));
                 llvm::Type* target_llvm_type = llvm_utils->get_type_from_ttype_t_util(x.m_target, target_type, module.get());
                 target = llvm_utils->create_gep2(target_llvm_type, target, 0);
