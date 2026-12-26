@@ -398,11 +398,21 @@ if (WITH_LLVM)
             AND NOT WITH_MLIR)
         # LLVM 10 and newer export an LLD CMake package. An older package
         # layout ships the same static libraries and headers without it.
+        # LLDConfig.cmake loads the LLVM it was built with, so an LLD of another
+        # version would replace the LLVM found above.
+        set(_llvm_version "${LLVM_PACKAGE_VERSION}")
         find_package(LLD CONFIG
             HINTS
+                "${LLVM_DIR}/../lld"
                 "$ENV{CONDA_PREFIX}/lib/cmake/lld"
                 "${CMAKE_PREFIX_PATH}/lib/cmake/lld"
         )
+        if (NOT LLVM_PACKAGE_VERSION STREQUAL _llvm_version)
+            message(FATAL_ERROR
+                "Found LLD ${LLVM_PACKAGE_VERSION} in ${LLD_DIR} for LLVM "
+                "${_llvm_version}. Install the lld package that matches this "
+                "LLVM or set LLD_DIR.")
+        endif()
         if (TARGET lldELF)
             get_target_property(_lld_elf_type lldELF TYPE)
             get_target_property(_lld_common_type lldCommon TYPE)
