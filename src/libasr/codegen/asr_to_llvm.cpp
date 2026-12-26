@@ -16520,7 +16520,8 @@ public:
             ptr_loads = 1 - reduce_loads;
             this->visit_expr(*cptr);
             llvm::Value* llvm_cptr = load_pointer_target(tmp);
-            if (ASR::is_a<ASR::StructInstanceMember_t>(*cptr)) {
+            if (ASR::is_a<ASR::StructInstanceMember_t>(*cptr) ||
+                    ASR::is_a<ASR::ArrayItem_t>(*cptr)) {
                 // `type(c_ptr)` requires an extra load here
                 // TODO: be more explicit about ptr_loads: https://github.com/lfortran/lfortran/issues/4245
                 llvm::Type* llvm_cptr_type = llvm_utils->get_type_from_ttype_t_util(cptr, ASRUtils::expr_type(cptr), module.get());
