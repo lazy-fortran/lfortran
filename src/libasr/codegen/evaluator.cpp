@@ -844,7 +844,7 @@ std::string format_macos_version(unsigned major, unsigned minor, unsigned micro)
 
 bool macos_version_numbers(const llvm::Triple &triple, unsigned &major,
         unsigned &minor, unsigned &micro) {
-#if LLVM_VERSION_MAJOR >= 15
+#if LLVM_VERSION_MAJOR >= 14
     llvm::VersionTuple version;
     if (!triple.getMacOSXVersion(version)) {
         return false;
