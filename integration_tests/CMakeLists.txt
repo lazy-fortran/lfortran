@@ -8011,6 +8011,7 @@ RUN(NAME intent_out_array_default_init_03 LABELS gfortran llvm)
 RUN(NAME intent_out_array_default_init_04 LABELS llvm)
 RUN(NAME intent_out_array_default_init_05 LABELS gfortran llvm)
 RUN(NAME intent_out_array_default_init_06 LABELS gfortran llvm llvm_wasm_emcc) # fixed-size component array of default-initialized elements
+RUN(NAME default_init_uniform_array_01 LABELS gfortran llvm llvm_wasm_emcc) # large component arrays whose default elements are all equal
 RUN(NAME array_shape_func_call LABELS gfortran llvm llvm_wasm llvm_wasm_emcc)
 RUN(NAME array_neg_extent_01 LABELS gfortran llvm)
 
