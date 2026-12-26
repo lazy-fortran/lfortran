@@ -22721,7 +22721,9 @@ public:
             if (equal_const_len <= 0) {
                 tmp = llvm::ConstantInt::get(llvm_utils->i32, 0);
             } else {
-                llvm::Type *size_t_ty = module->getDataLayout().getIntPtrType(context);
+                // The layout of the module is the one of the host, see visit_TranslationUnit
+                llvm::Type *size_t_ty = llvm::Type::getIntNTy(context,
+                    8 * compiler_options.po.c_pointer_kind);
                 llvm::Function *memcmp_fn = LLVM::get_or_declare_function(
                     *module, "memcmp", llvm_utils->i32,
                     {character_type, character_type, size_t_ty});
