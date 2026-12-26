@@ -1,3 +1,4 @@
+#include <cstring>
 #include <libasr/asr.h>
 #include <libasr/containers.h>
 #include <libasr/exception.h>
@@ -3740,6 +3741,32 @@ class ArrayOpVisitor: public ASR::CallReplacerOnExpressionsVisitor<ArrayOpVisito
             nullptr, x.m_realloc_lhs, false)));
     }
 
+    // The one value of all elements of a large constant that is assigned to an
+    // array of fixed size, or nullptr. A loop over the scalar replaces one
+    // statement per element: the default `a(256, 256) = 0` of a component is
+    // such a constant with 65536 elements.
+    ASR::expr_t* uniform_array_constant_element(ASR::expr_t* target, ASR::expr_t* value) {
+        constexpr int64_t UNROLLED_AT_MOST = 32;
+        if (!ASR::is_a<ASR::ArrayConstant_t>(*value) ||
+                !ASRUtils::is_fixed_size_array(ASRUtils::expr_type(target)) ||
+                ASRUtils::is_allocatable_or_pointer(ASRUtils::expr_type(target))) {
+            return nullptr;
+        }
+        ASR::ArrayConstant_t* constant = ASR::down_cast<ASR::ArrayConstant_t>(value);
+        ASR::ttype_t* element_type = ASRUtils::extract_type(constant->m_type);
+        if (!ASRUtils::is_integer(*element_type) && !ASRUtils::is_real(*element_type) &&
+                !ASRUtils::is_logical(*element_type)) {
+            return nullptr;
+        }
+        int64_t n = ASRUtils::get_fixed_size_of_array(constant->m_type);
+        if (n <= UNROLLED_AT_MOST || constant->m_n_data % n != 0) return nullptr;
+        // Equal bytes, so that a negative zero stays one
+        size_t bytes = constant->m_n_data / n;
+        const char* data = static_cast<const char*>(constant->m_data);
+        if (std::memcmp(data, data + bytes, constant->m_n_data - bytes) != 0) return nullptr;
+        return ASRUtils::fetch_ArrayConstant_value(al, constant, 0);
+    }
+
     void visit_Assignment(const ASR::Assignment_t& x) {
         if (ASRUtils::ElementwiseReduction::is_assigned_by_loop(x.m_target, x.m_value,
                 x.m_overloaded)) {
@@ -3805,6 +3832,9 @@ class ArrayOpVisitor: public ASR::CallReplacerOnExpressionsVisitor<ArrayOpVisito
             || ASRUtils::is_assumed_rank_array(ASRUtils::expr_type(xx.m_value));
         xx.m_value = ASRUtils::get_past_array_broadcast(xx.m_value);
         const Location loc = x.base.base.loc;
+        if (ASR::expr_t* element = uniform_array_constant_element(xx.m_target, xx.m_value)) {
+            xx.m_value = element;
+        }
 
         // A BitCast from a scalar to an array reinterprets consecutive bytes of
         // the scalar across elements of the result array and is never an
