@@ -17811,6 +17811,21 @@ static void store_formatted_read_int(void* ptr, int32_t type_code, int64_t value
     }
 }
 
+// Store the decimal integer `text`. Returns false if it does not fit.
+static bool store_decimal_read_int(void* ptr, int32_t type_code, const char* text)
+{
+    errno = 0;
+    int64_t value = (int64_t)strtoll(text, NULL, 10);
+    if (errno == ERANGE) return false;
+    int bits = 8 * (int)formatted_read_component_size(type_code);
+    if (bits < 64) {
+        int64_t limit = (int64_t)1 << (bits - 1);
+        if (value < -limit || value >= limit) return false;
+    }
+    store_formatted_read_int(ptr, type_code, value);
+    return true;
+}
+
 // Copy the numeric input field `field` to `out` (which may be `field` itself)
 // with its blanks processed, and return the new length. blank_mode: 0 = BN
 // (blank null - ignore blanks), 1 = BZ (blank zero - ignore the leading
@@ -17864,9 +17879,7 @@ static void parse_integer_from_buffer(char* buffer, int field_len,
         return;
     }
 
-    store_formatted_read_int(int_ptr, type_code,
-        (int64_t)strtoll(processed, NULL, 10));
-
+    *error = !store_decimal_read_int(int_ptr, type_code, processed);
     internal_free(processed);
 }
 
@@ -17937,9 +17950,9 @@ static bool parse_real_from_buffer(char* buffer, int field_len,
         if (temp) {
             memcpy(temp, buffer, field_len);
             temp[field_len] = '\0';
-            store_formatted_read_int(real_ptr, type_code,
-                (int64_t)strtoll(temp, NULL, 10));
+            bool fits = store_decimal_read_int(real_ptr, type_code, temp);
             internal_free(temp);
+            return fits;
         }
         return true;
     }
@@ -20970,6 +20983,19 @@ static int _lfortran_skip_comma(char *buf, int *skip, int64_t off, int64_t *offs
     return 0;
 }
 
+// Read a decimal integer as sscanf("%d%n") does, and return 0 also when it does
+// not fit into [min, max]. sscanf leaves that case undefined.
+static int scan_integer(const char *text, int64_t min, int64_t max,
+        int64_t *value, int *used) {
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(text, &end, 10);
+    if (end == text || errno == ERANGE || v < min || v > max) return 0;
+    *value = v;
+    *used = (int)(end - text);
+    return 1;
+}
+
 LFORTRAN_API void _lfortran_string_read_i8(char *str, int64_t len, char *format, int8_t *i, int32_t *iostat, int64_t *offset) {
     int64_t value_offset;
     if (string_read_scalar_item(&str, &len, &offset, &value_offset)) {
@@ -20979,18 +21005,19 @@ LFORTRAN_API void _lfortran_string_read_i8(char *str, int64_t len, char *format,
     int64_t off = offset ? *offset : 0;
     char *buf = to_c_string((const fchar*)(str + off), len - off);
     int rc;
-    int32_t tmp;
+    int64_t tmp;
     int skip = 0;
+    int n = 0;
+    (void)format;
     if (offset) {
         if (_lfortran_skip_comma(buf, &skip, off, offset, iostat)) {
             internal_free(buf);
             return;
         }
-        int n = 0;
-        rc = sscanf(buf + skip, "%d%n", &tmp, &n);
+        rc = scan_integer(buf + skip, INT8_MIN, INT8_MAX, &tmp, &n);
         *offset = off + skip + n;
     } else {
-        rc = sscanf(buf, format, &tmp);
+        rc = scan_integer(buf, INT8_MIN, INT8_MAX, &tmp, &n);
     }
     int is_eof = _lfortran_buf_is_blank(buf + skip);
     internal_free(buf);
@@ -21012,18 +21039,19 @@ LFORTRAN_API void _lfortran_string_read_i16(char *str, int64_t len, char *format
     int64_t off = offset ? *offset : 0;
     char *buf = to_c_string((const fchar*)(str + off), len - off);
     int rc;
-    int32_t tmp;
+    int64_t tmp;
     int skip = 0;
+    int n = 0;
+    (void)format;
     if (offset) {
         if (_lfortran_skip_comma(buf, &skip, off, offset, iostat)) {
             internal_free(buf);
             return;
         }
-        int n = 0;
-        rc = sscanf(buf + skip, "%d%n", &tmp, &n);
+        rc = scan_integer(buf + skip, INT16_MIN, INT16_MAX, &tmp, &n);
         *offset = off + skip + n;
     } else {
-        rc = sscanf(buf, format, &tmp);
+        rc = scan_integer(buf, INT16_MIN, INT16_MAX, &tmp, &n);
     }
     int is_eof = _lfortran_buf_is_blank(buf + skip);
     internal_free(buf);
@@ -21054,8 +21082,8 @@ LFORTRAN_API void _lfortran_string_read_i32(char *str, int64_t len, char *format
 
     /* Parse integer */
     int n = 0;
-    int32_t tmp_i;
-    int rc = sscanf(buf + skip, "%d%n", &tmp_i, &n);
+    int64_t tmp_i;
+    int rc = scan_integer(buf + skip, INT32_MIN, INT32_MAX, &tmp_i, &n);
 
     if (rc == 1) {
         char next = buf[skip + n];
@@ -21068,7 +21096,7 @@ LFORTRAN_API void _lfortran_string_read_i32(char *str, int64_t len, char *format
                          && next != ',' && next != '/') {
             rc = 0;
         } else {
-            *i = tmp_i;
+            *i = (int32_t)tmp_i;
             if (offset) *offset = off + skip + n;
         }
     }
@@ -21101,7 +21129,7 @@ LFORTRAN_API void _lfortran_string_read_i64(char *str, int64_t len, char *format
     /* Parse integer */
     int n = 0;
     int64_t tmp_i;
-    int rc = sscanf(buf + skip, "%" PRId64 "%n", &tmp_i, &n);
+    int rc = scan_integer(buf + skip, INT64_MIN, INT64_MAX, &tmp_i, &n);
 
     if (rc == 1) {
         char next = buf[skip + n];

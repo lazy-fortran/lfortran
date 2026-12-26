@@ -9389,10 +9389,22 @@ namespace Repeat {
         int char_kind = ASRUtils::extract_kind_from_ttype_t(ASRUtils::expr_type(args[0]));
         // The result length is a character count, so repeat whole characters
         // rather than bytes.
-        size_t len = ASRUtils::string_value_characters(str, char_kind).size();
+        size_t len;
+        std::string once;
+        if (char_kind == 1) {
+            // The value may contain null bytes, so its type gives the length.
+            int64_t type_len = 0;
+            extract_value_(expr_value(ASRUtils::get_string_type(
+                expr_value(args[0]))->m_len), type_len);
+            len = type_len;
+            once.assign(str, len);
+        } else {
+            len = ASRUtils::string_value_characters(str, char_kind).size();
+            once = str;
+        }
         size_t new_len = len*n;
         std::string repeated;
-        for (int64_t i = 0; i < n; i++) repeated += str;
+        for (int64_t i = 0; i < n; i++) repeated += once;
         char* result = s2c(al, repeated);
         ASR::ttype_t *return_type = b.String(
             ASRUtils::EXPR(ASR::make_IntegerConstant_t(al, loc, new_len,
